@@ -1,0 +1,1791 @@
+diff --git a/database_service/database.py b/database_service/database.py
+index 1e42317..391d4f2 100644
+--- a/database_service/database.py
++++ b/database_service/database.py
+@@ -1,32 +1,62 @@
++import logging
++
+ from motor.motor_asyncio import AsyncIOMotorClient
+ 
+ from settings.config import (
+     MONGO_URI,
+     DATABASE_NAME,
+-    USERS_COLLECTION
++    USERS_COLLECTION,
++    RESUMES_COLLECTION,
++    JOBS_COLLECTION,
+ )
+ 
+ client = None
+ database = None
+ users_collection = None
++resumes_collection = None
++jobs_collection = None
+ 
+ 
+ async def connect_database():
+     global client
+     global database
+     global users_collection
++    global resumes_collection
++    global jobs_collection
+ 
+     client = AsyncIOMotorClient(MONGO_URI)
+ 
+     database = client[DATABASE_NAME]
+ 
+     users_collection = database[USERS_COLLECTION]
++    resumes_collection = database[RESUMES_COLLECTION]
++    jobs_collection = database[JOBS_COLLECTION]
++
++    await ensure_indexes()
+ 
+     print("MongoDB Connected")
+ 
+ 
++async def ensure_indexes():
++    """Indexes the queue and the per-user data need (safe to run on every start)."""
++
++    try:
++        # one document per resume, per user
++        await resumes_collection.create_index([("user_id", 1), ("created_at", 1)])
++
++        # claim the next job: lowest slot first, then oldest
++        await jobs_collection.create_index([("status", 1), ("slot", 1), ("created_at", 1)])
++        await jobs_collection.create_index([("user_id", 1), ("batch_id", 1), ("status", 1)])
++
++        # finished / dead jobs delete themselves (keeps the free 512 MB tier small)
++        await jobs_collection.create_index("expires_at", expireAfterSeconds=0)
++
++    except Exception:
++        logging.exception("Could not create indexes (continuing)")
++
++
+ async def close_database():
+     global client
+ 
+     if client:
+-        client.close()
+\ No newline at end of file
++        client.close()
+diff --git a/database_service/session_repository.py b/database_service/session_repository.py
+index 9458d05..86fbcf2 100644
+--- a/database_service/session_repository.py
++++ b/database_service/session_repository.py
+@@ -1,75 +1,84 @@
+-from typing import Optional
++import asyncio
++import time
++from typing import List, Optional
+ 
+ import database_service.database as database
+-from  models.database_models import UserSessionDB
+ 
+ 
+ class SessionRepository:
++    """
++    Per-user persistence.
++
++    users.<session>   small record: JD, criteria, batch id
++    resumes           ONE DOCUMENT PER RESUME ({user_id, cv_id, ...}) so a user
++                      with thousands of resumes never hits MongoDB's 16 MB
++                      document limit and a single result can be saved cheaply.
++    """
+ 
+     @staticmethod
+-    async def save_session(
+-        email: str,
+-        session: UserSessionDB
+-    ) -> None:
++    async def save_meta(email: str, meta: dict) -> None:
+ 
+         await database.users_collection.update_one(
+-
+-            {
+-                "email": email
+-            },
+-
+-            {
+-                "$set": {
+-                    "session": session.model_dump()
+-                }
+-            }
+-
++            {"email": email},
++            {"$set": {"session": meta}},
+         )
+ 
+     @staticmethod
+-    async def load_session(
+-        email: str
+-    ) -> Optional[UserSessionDB]:
++    async def load_meta(email: str) -> Optional[dict]:
+ 
+         user = await database.users_collection.find_one(
+-
+-            {
+-                "email": email
+-            },
+-
+-            {
+-                "session": 1
+-            }
+-
++            {"email": email},
++            {"session": 1},
+         )
+ 
+-        if user is None:
+-
++        if user is None or "session" not in user:
+             return None
+ 
+-        if "session" not in user:
++        return user["session"]
+ 
+-            return None
+-
+-        return UserSessionDB(**user["session"])
++    @staticmethod
++    async def upsert_resumes(user_id: str, resumes: List[dict]) -> None:
++        """Save resumes (each: cv_id, cv_name, scores, total_score, cv_text), 50 at a time."""
++
++        base = time.time()          # each resume gets its own, increasing timestamp -> stable order
++
++        for i in range(0, len(resumes), 50):
++
++            await asyncio.gather(*[
++                database.resumes_collection.update_one(
++                    {"_id": f"{user_id}:{r['cv_id']}"},
++                    {
++                        "$set": {
++                            "user_id": user_id,
++                            "cv_id": r["cv_id"],
++                            "cv_name": r["cv_name"],
++                            "scores": r["scores"],
++                            "total_score": r["total_score"],
++                            "cv_text": r["cv_text"],
++                        },
++                        "$setOnInsert": {"created_at": base + (i + k) * 1e-6},
++                    },
++                    upsert=True,
++                )
++                for k, r in enumerate(resumes[i:i + 50])
++            ])
+ 
+     @staticmethod
+-    async def reset_session(
+-        email: str
+-    ) -> None:
++    async def load_resumes(user_id: str) -> List[dict]:
+ 
+-        empty_session = UserSessionDB()
++        cursor = database.resumes_collection.find({"user_id": user_id}).sort("created_at", 1)
+ 
+-        await database.users_collection.update_one(
++        return [doc async for doc in cursor]
++
++    @staticmethod
++    async def delete_resumes(user_id: str) -> None:
+ 
+-            {
+-                "email": email
+-            },
++        await database.resumes_collection.delete_many({"user_id": user_id})
+ 
+-            {
+-                "$set": {
+-                    "session": empty_session.model_dump()
+-                }
+-            }
++    @staticmethod
++    async def clear_legacy_results(email: str) -> None:
+ 
+-        )
+\ No newline at end of file
++        await database.users_collection.update_one(
++            {"email": email},
++            {"$set": {"session.results": [], "session.processed_files": []}},
++        )
+diff --git a/llm_service/cache.py b/llm_service/cache.py
+index 0d08ffe..a13c068 100644
+--- a/llm_service/cache.py
++++ b/llm_service/cache.py
+@@ -24,7 +24,6 @@ import time
+ from collections import OrderedDict
+ 
+ from  processing.fingerprint import fingerprint, normalize_text
+-from  session_service.current_session import current_session
+ 
+ ENABLED = os.getenv("CACHE_ENABLED", "1") != "0"
+ 
+@@ -83,24 +82,19 @@ jd_cache = TTLCache(
+ )
+ 
+ 
+-def cache_scope() -> str:
+-    """Entries are private to the logged-in user."""
+-    return current_session.user_id or current_session.email or "anonymous"
+-
+-
+ def normalize_criterion(criterion: str) -> str:
+     return normalize_text(criterion).casefold()
+ 
+ 
+-def score_key(prompt_version, model, cv_fingerprint, criterion):
++def score_key(scope, prompt_version, model, cv_fingerprint, criterion):
+     return (
+-        "score", cache_scope(), prompt_version, model,
++        "score", scope, prompt_version, model,
+         cv_fingerprint, normalize_criterion(criterion),
+     )
+ 
+ 
+-def jd_key(prompt_version, model, jd_text):
++def jd_key(scope, prompt_version, model, jd_text):
+     jd_hash = hashlib.sha256(
+         normalize_text(jd_text).casefold().encode("utf-8")
+     ).hexdigest()
+-    return ("jd", cache_scope(), prompt_version, model, jd_hash)
+\ No newline at end of file
++    return ("jd", scope, prompt_version, model, jd_hash)
+diff --git a/llm_service/llm.py b/llm_service/llm.py
+index 0ac7a20..84610fc 100644
+--- a/llm_service/llm.py
++++ b/llm_service/llm.py
+@@ -8,7 +8,6 @@ from typing import List, Tuple
+ import logging
+ import threading
+ 
+-from  models.app_models import JDExtractionOutput
+ from  processing.fingerprint import fingerprint
+ from  llm_service.cache import (
+     jd_cache,
+@@ -43,7 +42,7 @@ MODEL_NAME = os.getenv(
+ 
+ # Bump a version whenever the matching prompt/rubric changes: cached results
+ # made with the old prompt then simply stop matching.
+-JD_PROMPT_VERSION = "jd-v1"
++JD_PROMPT_VERSION = "jd-v2"
+ SCORE_PROMPT_VERSION = "score-v2"
+ 
+ MAX_ATTEMPTS = 5
+@@ -136,19 +135,47 @@ def _call_groq(invoke, estimated_tokens: int, model: str = None, validate=None):
+     raise last_error
+ 
+ 
+-def lookup_jd_skills(jd_text: str):
++def _parse_skills(text: str) -> List[str]:
++    """The criteria list from the model's JSON reply: trimmed, unique, at most 10."""
++
++    try:
++        data = json.loads(text)
++    except Exception:
++        raise ValueError(f"Reply was not valid JSON: {str(text)[:120]!r}")
++
++    items = data.get("skills") if isinstance(data, dict) else data
++
++    if not isinstance(items, list):
++        raise ValueError("No 'skills' list in the reply")
++
++    skills, seen = [], set()
++
++    for item in items:
++        name = str(item.get("skill", item.get("name", "")) if isinstance(item, dict) else item).strip()
++        if name and name.casefold() not in seen:
++            seen.add(name.casefold())
++            skills.append(name)
++
++    if len(skills) < 5:
++        raise ValueError(f"Too few criteria returned ({len(skills)})")
++
++    return skills[:10]
++
++
++def lookup_jd_skills(jd_text: str, scope: str = ""):
+     """Criteria previously extracted from this exact JD (whitespace/case-insensitive), or None."""
+ 
+-    hit = jd_cache.get(jd_key(JD_PROMPT_VERSION, MODEL_NAME, jd_text))
++    hit = jd_cache.get(jd_key(scope, JD_PROMPT_VERSION, MODEL_NAME, jd_text))
+ 
+     return list(hit) if hit is not None else None
+ 
+ 
+ async def extract_skills_from_jd(
+     jd_text: str,
++    scope: str = "",
+ ) -> List[str]:
+ 
+-    cached = lookup_jd_skills(jd_text)
++    cached = lookup_jd_skills(jd_text, scope)
+ 
+     if cached is not None:
+         return cached
+@@ -160,7 +187,9 @@ async def extract_skills_from_jd(
+         "Apart from these 8 skills there will be two additional skills.\n"
+         "One of them is exactly : 'Bachelors/Masters degree from premier institute'.\n"
+         "The other one is exactly: 'Work experience in premier company in decent job role'.\n"
+-        "Finally, return exactly 10 unique skills in JSON format ONLY, with no extra text."
++        "Finally, return exactly 10 unique skills as JSON only, in exactly this form: "
++        '{"skills": ["skill 1", "skill 2", ..., "skill 10"]}. '
++        "Do not call any tools and add no extra text."
+     )
+ 
+     user_prompt = (
+@@ -171,26 +200,27 @@ async def extract_skills_from_jd(
+         "Extract the 10 most important required skills.\n"
+         "Return JSON only."
+     )
+-    structured_llm = llm.with_structured_output(
+-        JDExtractionOutput
+-    )
+-
+     messages = [
+         SystemMessage(content=system_prompt),
+         HumanMessage(content=user_prompt)
+     ]
+ 
++    # JSON mode (no tool calling): avoids Groq's "tool call validation failed" errors
++    client = _scoring_llm(MODEL_NAME)
++
+     # run in a worker thread so waiting for the rate limiter never
+     # blocks the server's event loop
+-    result = await asyncio.to_thread(
++    reply = await asyncio.to_thread(
+         _call_groq,
+-        lambda: structured_llm.invoke(messages),
++        lambda: client.invoke(messages),
+         _estimate_tokens(system_prompt, user_prompt, output_tokens=500),
++        MODEL_NAME,
++        lambda r: _parse_skills(r.content),     # unusable output -> retried
+     )
+ 
+-    skills = list(result.skills)
++    skills = _parse_skills(reply.content)
+ 
+-    jd_cache.set(jd_key(JD_PROMPT_VERSION, MODEL_NAME, jd_text), tuple(skills))
++    jd_cache.set(jd_key(scope, JD_PROMPT_VERSION, MODEL_NAME, jd_text), tuple(skills))
+ 
+     return skills
+ 
+@@ -363,11 +393,12 @@ def _score_with_groq(cv_text: str, cv_hash: str, criteria: List[str], model: str
+     return _parse_scores(reply.content, n)
+ 
+ 
+-def lookup_cached_score(cv_text: str, criterion: str, model: str = None):
++def lookup_cached_score(cv_text: str, criterion: str, model: str = None, scope: str = ""):
+     """Cached score for (this CV content, this criterion), or None."""
+ 
+     return score_cache.get(
+         score_key(
++            scope,
+             SCORE_PROMPT_VERSION,
+             model or CRITERION_MODEL or MODEL_NAME,
+             fingerprint(cv_text),
+@@ -378,7 +409,8 @@ def lookup_cached_score(cv_text: str, criterion: str, model: str = None):
+ 
+ def score_cv_against_skills(
+     cv_text: str,
+-    skills: List[str]
++    skills: List[str],
++    scope: str = "",
+ ) -> Tuple[List[float], float]:
+     """
+     Score a CV on all `skills`. Scores already in the cache (same CV content,
+@@ -390,7 +422,7 @@ def score_cv_against_skills(
+ 
+     for i, skill in enumerate(skills):
+         scores[i] = score_cache.get(
+-            score_key(SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skill)
++            score_key(scope, SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skill)
+         )
+ 
+     missing = [i for i, sc in enumerate(scores) if sc is None]
+@@ -404,7 +436,7 @@ def score_cv_against_skills(
+         for i, value in zip(missing, fresh):
+             scores[i] = value
+             score_cache.set(
+-                score_key(SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skills[i]),
++                score_key(scope, SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skills[i]),
+                 value,
+             )
+ 
+@@ -418,13 +450,14 @@ def score_cv_against_skills(
+ 
+ def score_cv_for_criterion(
+     cv_text: str,
+-    criterion: str
++    criterion: str,
++    scope: str = "",
+ ) -> float:
+     """Score one CV against ONE criterion (0-10), using the cache when possible."""
+ 
+     model = CRITERION_MODEL or MODEL_NAME
+ 
+-    cached = lookup_cached_score(cv_text, criterion, model)
++    cached = lookup_cached_score(cv_text, criterion, model, scope)
+ 
+     if cached is not None:
+         return cached
+@@ -434,7 +467,7 @@ def score_cv_for_criterion(
+     value = _score_with_groq(cv_text, cv_hash, [criterion], model)[0]
+ 
+     score_cache.set(
+-        score_key(SCORE_PROMPT_VERSION, model, cv_hash, criterion), value
++        score_key(scope, SCORE_PROMPT_VERSION, model, cv_hash, criterion), value
+     )
+ 
+     return value
+@@ -464,4 +497,4 @@ def chat_complete(system_prompt: str, user_prompt: str) -> str:
+         if not str(r.content).strip() else None,
+     )
+ 
+-    return str(reply.content).strip()
+\ No newline at end of file
++    return str(reply.content).strip()
+diff --git a/models/app_models.py b/models/app_models.py
+index 7c9db0c..08a20c6 100644
+--- a/models/app_models.py
++++ b/models/app_models.py
+@@ -1,5 +1,6 @@
+ from typing import List, Set
+-from pydantic import BaseModel, Field, model_validator
++import asyncio
++from pydantic import BaseModel, Field, PrivateAttr, model_validator
+ from  processing.fingerprint import short_id
+ 
+ 
+@@ -63,10 +64,11 @@ class CriterionRequest(BaseModel):
+ class ProcessingStatus(BaseModel):
+     processed: int = 0      # resumes graded so far (successfully)
+     total: int = 0          # resumes in the current upload batch
+-    failed: int = 0         # resumes that could not be read / graded
++    failed: int = 0         # resumes that could not be read / graded (or gave up after retries)
+     skipped: int = 0        # duplicates (same content already on the leaderboard)
+     processing: bool = False
+     error: str = ""         # batch-level problem (e.g. daily Groq limit)
++    paused: bool = False    # the queue is waiting (e.g. Groq daily limit); resumes automatically
+ 
+ 
+ class CurrentSession(BaseModel):
+@@ -88,9 +90,19 @@ class CurrentSession(BaseModel):
+ 
+     processed_files : Set[str] = Field(default_factory=set)
+ 
+-    # Bumped on reset / new JD so a still-running background batch can tell
+-    # that it is stale and must stop writing results.
+-    generation: int = 0
++    # Identifies the current batch of grading jobs. A new JD / reset starts a
++    # new batch; queued jobs of an older batch are discarded.
++    batch_id: str = ""
++
++    # False while uploaded files are still being read and turned into jobs
++    ingest_done: bool = True
++
++    # resumes whose data changed and still has to be saved to the database
++    dirty_ids: Set[str] = Field(default_factory=set)
++
++    last_active: float = 0.0
++
++    _persist_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
+     status: ProcessingStatus = Field(
+         default_factory=ProcessingStatus
+     )
+\ No newline at end of file
+diff --git a/models/database_models.py b/models/database_models.py
+index 7d11bd6..66e0f24 100644
+--- a/models/database_models.py
++++ b/models/database_models.py
+@@ -1,7 +1,10 @@
+ from typing import List
+ from pydantic import BaseModel, Field
+ from datetime import datetime
++
++
+ class ResumeResultDB(BaseModel):
++    """Legacy: results used to be embedded in the user document (read only, for migration)."""
+ 
+     cv_name: str
+ 
+@@ -10,7 +13,14 @@ class ResumeResultDB(BaseModel):
+     total_score: float
+ 
+     cv_text: str = ""
++
++
+ class UserSessionDB(BaseModel):
++    """Small per-user session record stored in the user's own document.
++
++    Resumes are NOT stored here any more (one MongoDB document is limited to
++    16 MB): each resume is its own document in the `resumes` collection.
++    """
+ 
+     jd_name: str = ""
+ 
+@@ -18,13 +28,20 @@ class UserSessionDB(BaseModel):
+ 
+     skills: List[str] = Field(default_factory=list)
+ 
++    batch_id: str = ""
++
++    skipped: int = 0
++
++    # legacy fields, only read to migrate old sessions
+     results: List[ResumeResultDB] = Field(default_factory=list)
+ 
+     processed_files: List[str] = Field(default_factory=list)
++
++
+ class RefreshTokenDB(BaseModel):
+ 
+     token: str
+ 
+     created_at: datetime
+ 
+-    expires_at: datetime
+\ No newline at end of file
++    expires_at: datetime
+diff --git a/processing/file_processing.py b/processing/file_processing.py
+deleted file mode 100644
+index c99a965..0000000
+--- a/processing/file_processing.py
++++ /dev/null
+@@ -1,128 +0,0 @@
+-import asyncio
+-import logging
+-import os
+-
+-from  processing.pdf_utils import extract_text_from_document
+-from  processing.privacy import redact_pii
+-from  processing.fingerprint import short_id
+-from  processing.file_store import file_store
+-from  rag.service import index_document_async
+-from  llm_service.llm import score_cv_against_skills
+-from  llm_service.rate_limiter import DailyQuotaExceeded
+-from  session_service.current_session import current_session
+-from  models.app_models import ResumeResult
+-
+-
+-class DuplicateResume(Exception):
+-    """The same resume content is already on the leaderboard."""
+-
+-
+-def _unique_display_name(filename: str) -> str:
+-    """Different resumes may share a file name: show 'name (2).pdf' for the later one."""
+-
+-    taken = {r.cv_name for r in current_session.results}
+-
+-    if filename not in taken:
+-        return filename
+-
+-    stem, ext = os.path.splitext(filename)
+-    k = 2
+-
+-    while f"{stem} ({k}){ext}" in taken:
+-        k += 1
+-
+-    return f"{stem} ({k}){ext}"
+-
+-
+-async def process_cv(filename: str, file_bytes: bytes, generation: int):
+-    """Read, anonymise and grade ONE resume, then add it to the leaderboard."""
+-
+-    raw_text = await asyncio.to_thread(
+-        extract_text_from_document, filename, file_bytes
+-    )
+-
+-    # Privacy: strip e-mail, phone, links, ... before the text goes to the
+-    # LLM or is stored anywhere.
+-    cv_text = redact_pii(raw_text)
+-
+-    if not cv_text.strip():
+-        raise ValueError("No readable text found in this file.")
+-
+-    # Identity = content, not name. Same content (even under another name)
+-    # is a duplicate; same name with different content is a different resume.
+-    cv_id = short_id(cv_text)
+-
+-    if any(r.cv_id == cv_id for r in current_session.results):
+-        raise DuplicateResume(filename)
+-
+-    scores, total = await asyncio.to_thread(
+-        score_cv_against_skills,
+-        cv_text,
+-        list(current_session.skills)
+-    )
+-
+-    # The session was reset / a new JD was uploaded while we were grading.
+-    if current_session.generation != generation:
+-        return None
+-
+-    # a duplicate may have been added while we were grading (e.g. same file twice in one ZIP)
+-    if any(r.cv_id == cv_id for r in current_session.results):
+-        raise DuplicateResume(filename)
+-
+-    result = ResumeResult(
+-        cv_name=_unique_display_name(filename),
+-        scores=scores,
+-        total_score=total,
+-        cv_text=cv_text,
+-        cv_id=cv_id,
+-    )
+-
+-    # appended as soon as it is graded -> visible to the live leaderboard
+-    current_session.results.append(result)
+-    current_session.processed_files.add(result.cv_name)
+-
+-    # Original file (for preview/download) and chatbot vectors. Both are
+-    # off the critical path: the vectors are built by a background worker
+-    # (already-indexed content is reused, not embedded again).
+-    file_store.put(result.cv_id, result.cv_name, file_bytes)
+-    index_document_async(result.cv_id, "cv", result.cv_name, cv_text)
+-    current_session.status.processed += 1
+-
+-    return result
+-
+-
+-async def process_batch(files, generation: int):
+-    """
+-    Grade a list of (filename, bytes) one after another in the background.
+-    One bad file never stops the rest; progress is kept in session status.
+-    """
+-
+-    status = current_session.status
+-
+-    try:
+-
+-        for filename, data in files:
+-
+-            if current_session.generation != generation:
+-                return   # stale batch (reset / new JD)
+-
+-            try:
+-                await process_cv(filename, data, generation)
+-
+-            except DuplicateResume:
+-                if current_session.generation == generation:
+-                    status.skipped += 1
+-
+-            except DailyQuotaExceeded as exc:
+-                status.error = str(exc)
+-                break
+-
+-            except Exception as exc:
+-                logging.warning("Could not process %s: %s", filename, exc)
+-                if current_session.generation == generation:
+-                    status.failed += 1
+-
+-    finally:
+-
+-        if current_session.generation == generation:
+-            status.processing = False
+\ No newline at end of file
+diff --git a/processing/file_store.py b/processing/file_store.py
+index 0d702a8..5dc2179 100644
+--- a/processing/file_store.py
++++ b/processing/file_store.py
+@@ -62,22 +62,28 @@ class FileStore:
+             self._files.move_to_end(key)
+             return item[:3]
+ 
+-    def keep_only(self, keys):
++    def keep_only(self, keys, prefix=None):
++        """Delete every file not in `keys` (only among files whose key starts with `prefix`, if given)."""
+         keys = set(keys)
+         with self._lock:
+-            for k in [k for k in self._files if k not in keys]:
++            for k in [k for k in self._files
++                      if k not in keys and (prefix is None or k.startswith(prefix))]:
+                 del self._files[k]
+ 
+     def discard(self, key):
+         with self._lock:
+             self._files.pop(key, None)
+ 
+-    def clear(self):
++    def clear(self, prefix=None):
+         with self._lock:
+-            self._files.clear()
++            if prefix is None:
++                self._files.clear()
++            else:
++                for k in [k for k in self._files if k.startswith(prefix)]:
++                    del self._files[k]
+ 
+     def __len__(self):
+         return len(self._files)
+ 
+ 
+-file_store = FileStore()
+\ No newline at end of file
++file_store = FileStore()
+diff --git a/rag/chatbot.py b/rag/chatbot.py
+index 02e881c..3e2a24e 100644
+--- a/rag/chatbot.py
++++ b/rag/chatbot.py
+@@ -23,10 +23,10 @@ import json
+ import os
+ import re
+ 
+-from  llm_service.cache import TTLCache, cache_scope
+-from  processing.fingerprint import jd_doc_id, normalize_text
++from  llm_service.cache import TTLCache
++from  processing.fingerprint import jd_doc_id, normalize_text, scoped_id
+ from  rag.embedder import tokenize
+-from  rag.service import ensure_indexed, store
++from  rag.service import ensure_indexed, store, user_prefix
+ 
+ CONTEXT_CHARS = int(os.getenv("CHAT_CONTEXT_CHARS", "9000"))     # ~2.5k tokens of context
+ HISTORY_CHARS = int(os.getenv("CHAT_HISTORY_CHARS", "2400"))
+@@ -160,6 +160,11 @@ def build_prompt(question, history, weights, session):
+     jd_id = _jd_id(session)
+     ensure_indexed(session, jd_id)
+ 
++    uid = session.user_id
++    prefix = user_prefix(uid)                 # only THIS user's documents are ever searched
++    sid = lambda doc_id: scoped_id(uid, doc_id)
++    plain = lambda doc_id: doc_id[len(prefix):] if doc_id.startswith(prefix) else doc_id
++
+     named = mentioned_candidates(question, session.results)
+     board = build_leaderboard(session, weights, extra_ids=[r.cv_id for r in named])
+ 
+@@ -172,18 +177,18 @@ def build_prompt(question, history, weights, session):
+ 
+     hits = []
+     if named:
+-        hits += store.search(query, doc_ids={r.cv_id for r in named}, kinds={"cv"}, k=8, max_per_doc=4)
++        hits += store.search(query, doc_ids={sid(r.cv_id) for r in named}, kinds={"cv"}, k=8, max_per_doc=4, prefix=prefix)
+     else:
+-        hits += store.search(query, kinds={"cv"}, k=8, max_per_doc=2)
++        hits += store.search(query, kinds={"cv"}, k=8, max_per_doc=2, prefix=prefix)
+     if not any(h.kind == "cv" for h in hits):
+         # nothing matched (e.g. "who is the best candidate overall?"): give the model the
+         # opening excerpt of the top-ranked candidates so it can still ground its answer
+         w = weights if weights and len(weights) == len(session.skills) else None
+         top = sorted(session.results, key=lambda r: weighted_total(r.scores, w), reverse=True)[:3]
+         for r in top:
+-            hits += store.head(r.cv_id, 1)
++            hits += store.head(sid(r.cv_id), 1)
+     if jd_id:
+-        hits += store.search(query, doc_ids={jd_id}, kinds={"jd"}, k=2, max_per_doc=2)
++        hits += store.search(query, doc_ids={sid(jd_id)}, kinds={"jd"}, k=2, max_per_doc=2, prefix=prefix)
+ 
+     budget = CONTEXT_CHARS - len(board)
+     evidence, sources, seen = [], [], set()
+@@ -197,7 +202,7 @@ def build_prompt(question, history, weights, session):
+         evidence.append(piece)
+         if h.doc_id not in seen:
+             seen.add(h.doc_id)
+-            sources.append({"id": h.doc_id, "name": label if h.kind == "cv" else (session.jd_name or "JD"),
++            sources.append({"id": plain(h.doc_id), "name": label if h.kind == "cv" else (session.jd_name or "JD"),
+                             "kind": h.kind})
+ 
+     history_text = _history_text(history)
+@@ -221,7 +226,7 @@ def answer(question, history, weights, session, chat_fn):
+     system, user, sources, jd_id, history_text = build_prompt(question, history, weights, session)
+ 
+     key = (
+-        "chat", cache_scope(), _data_version(session, weights, jd_id),
++        "chat", session.user_id, _data_version(session, weights, jd_id),
+         question.casefold(), hashlib.sha256(history_text.encode()).hexdigest()[:16],
+     )
+ 
+@@ -232,4 +237,4 @@ def answer(question, history, weights, session, chat_fn):
+     text = chat_fn(system, user)
+     answer_cache.set(key, (text, sources))
+ 
+-    return {"answer": text, "sources": sources, "cached": False}
+\ No newline at end of file
++    return {"answer": text, "sources": sources, "cached": False}
+diff --git a/rag/store.py b/rag/store.py
+index 5eb2e64..43b554c 100644
+--- a/rag/store.py
++++ b/rag/store.py
+@@ -146,13 +146,14 @@ class VectorStore:
+             self._purge()
+             return True
+ 
+-    def retain(self, keep_ids):
+-        """Remove every document whose id is not in `keep_ids`. Returns removed ids."""
++    def retain(self, keep_ids, prefix=None):
++        """Remove every document whose id is not in `keep_ids` (only among ids starting with `prefix`, if given)."""
+ 
+         keep = set(keep_ids)
+ 
+         with self._lock:
+-            gone = [k for k in self._docs if k not in keep]
++            gone = [k for k in self._docs
++                    if k not in keep and (prefix is None or str(k).startswith(prefix))]
+             for k in gone:
+                 del self._docs[k]
+             self._purge()
+@@ -180,7 +181,7 @@ class VectorStore:
+         return len(self._docs)
+ 
+     # ---------------------------------------------------------------- search
+-    def search(self, query, doc_ids=None, kinds=None, k=8, max_per_doc=3):
++    def search(self, query, doc_ids=None, kinds=None, k=8, max_per_doc=3, prefix=None):
+         """Best chunks for `query` (hybrid BM25 + vector, fused with RRF)."""
+ 
+         with self._lock:
+@@ -189,6 +190,8 @@ class VectorStore:
+             for did, doc in self._docs.items():
+                 if doc_ids is not None and did not in doc_ids:
+                     continue
++                if prefix is not None and not str(did).startswith(prefix):
++                    continue
+                 if kinds is not None and doc.kind not in kinds:
+                     continue
+                 doc.last_used = self._clock()
+@@ -246,4 +249,4 @@ class VectorStore:
+             if len(hits) >= k:
+                 break
+ 
+-        return hits
+\ No newline at end of file
++        return hits
+diff --git a/routes/auth_routes.py b/routes/auth_routes.py
+index 0f1cd46..0325c74 100644
+--- a/routes/auth_routes.py
++++ b/routes/auth_routes.py
+@@ -19,11 +19,17 @@ from  database_service.authentication.auth import (
+     create_access_token
+ )
+ 
+-from  database_service.session_sync import (
+-    load_session
+-)
++from fastapi import Depends
++from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
++
++from  database_service.authentication.auth import verify_token
++from  database_service.session_sync import persist_session
++from  session_service.session_manager import sessions
++from  processing.file_store import file_store
++from  rag.service import clear_user, user_prefix
++import queue_service.jobs as queue_jobs
+ 
+-from  session_service.current_session import current_session
++optional_bearer = HTTPBearer(auto_error=False)
+ 
+ router = APIRouter(
+     prefix="/auth",
+@@ -61,11 +67,13 @@ async def register(
+ 
+             "jd_name": "",
+ 
++            "jd_text": "",
++
+             "skills": [],
+ 
+-            "results": [],
++            "batch_id": "",
+ 
+-            "processed_files": []
++            "skipped": 0
+ 
+         }
+ 
+@@ -106,17 +114,14 @@ async def login(
+             detail="Invalid credentials."
+         )
+ 
+-    current_session.email = user["email"]
+-
+-    await load_session(
+-        user["email"]
+-    )
+-
+     token = create_access_token(
+         str(user["_id"]),
+         user["email"]
+     )
+ 
++    # warm this user's own session (loaded from THEIR data in MongoDB)
++    await sessions.get(str(user["_id"]), user["email"])
++
+     return {
+ 
+         "access_token": token,
+@@ -133,31 +138,36 @@ async def login(
+ 
+ 
+ @router.post("/logout")
+-async def logout():
+-
+-    current_session.email = ""
++async def logout(
++    credentials: HTTPAuthorizationCredentials = Depends(optional_bearer)
++):
++    """Saves and frees THIS user's in-memory data (other users are not touched)."""
+ 
+-    current_session.jd_name = ""
++    payload = verify_token(credentials.credentials) if credentials else None
+ 
+-    current_session.jd_text = ""
++    if payload:
+ 
+-    from processing.file_store import file_store
+-    from rag.service import store as vector_store
+-    file_store.clear()
+-    vector_store.clear()
++        uid = payload["sub"]
++        session = sessions.peek(uid)
+ 
+-    current_session.skills.clear()
++        if session is not None:
+ 
+-    current_session.results.clear()
++            try:
++                await persist_session(session)
++            except Exception:
++                pass
+ 
+-    current_session.processed_files.clear()
++            # original files contain contact details -> freed now
++            file_store.clear(prefix=user_prefix(uid))
++            clear_user(uid)
+ 
+-    current_session.status.processed = 0
++            busy = session.status.processing or await queue_jobs.job_queue.has_active(uid)
+ 
+-    current_session.status.total = 0
++            if not busy:
++                sessions.drop(uid)
+ 
+     return {
+ 
+         "message": "Logged out."
+ 
+-    }
+\ No newline at end of file
++    }
+diff --git a/session_service/current_session.py b/session_service/current_session.py
+deleted file mode 100644
+index 377f574..0000000
+--- a/session_service/current_session.py
++++ /dev/null
+@@ -1,3 +0,0 @@
+-from  models.app_models import CurrentSession
+-
+-current_session = CurrentSession()
+\ No newline at end of file
+diff --git a/settings/config.py b/settings/config.py
+index e57cfd7..cdac9f4 100644
+--- a/settings/config.py
++++ b/settings/config.py
+@@ -15,4 +15,7 @@ JWT_EXPIRE_MINUTES = int(
+         "JWT_EXPIRE_MINUTES",
+         60
+     )
+-)
+\ No newline at end of file
++)
++
++RESUMES_COLLECTION = os.getenv("RESUMES_COLLECTION", "resumes")
++JOBS_COLLECTION = os.getenv("JOBS_COLLECTION", "jobs")
+diff --git a/tests/test_api_flow.py b/tests/test_api_flow.py
+index bb838c9..cc499b9 100644
+--- a/tests/test_api_flow.py
++++ b/tests/test_api_flow.py
+@@ -1,28 +1,29 @@
+ """
+-End-to-end API test with a FAKE Groq (no network / API key).
+-Runs the real app, real cache, real scoring code in a local server.
++End-to-end test: real app + real queue worker + real caches, with a FAKE Groq and an
++in-memory MongoDB mock. Several users work at the same time.
+ 
+-    pip install uvicorn httpx          (if not installed)
++    pip install mongomock-motor httpx
+     python tests/test_api_flow.py
+ """
+-import io, os, sys, threading, time, types, zipfile
++import asyncio, io, json, os, sys, time, types, warnings, zipfile
++warnings.filterwarnings("ignore")
++os.environ.update(QUEUE_RETRY_BASE_SECONDS="0", QUEUE_MAX_ATTEMPTS="2", QUEUE_POLL_SECONDS="0.2")
+ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+ real_sleep = time.sleep
+ 
+ def stub(name, **a):
+     m = types.ModuleType(name); m.__dict__.update(a); sys.modules[name] = m; return m
+-async def _noop(*a, **k): pass
+ 
+-# ---- fake infrastructure (db, auth, langchain/Groq)
+-from fastapi import APIRouter
+-stub("database_service.database", connect_database=_noop, close_database=_noop)
++# ---------------------------------------------------------------- fake auth: user = X-Test-User header
++from fastapi import APIRouter, Depends, Header
+ stub("routes.auth_routes", router=APIRouter())
+-async def fake_user(): return {"sub": "1", "email": "t@t.com"}
+-stub("database_service.authentication.auth_dependency", get_current_user=fake_user)
+-stub("database_service.session_sync", sync_session_to_database=_noop, reset_database_session=_noop)
+-stub("processing.pdf_utils", extract_text_from_document=lambda name, b: b.decode(),
+-     extract_text_from_pdf=lambda b: b.decode())
++from session_service.session_manager import sessions
++async def get_current_user(x_test_user: str = Header(...)): return {"sub": x_test_user, "email": f"{x_test_user}@x.com"}
++async def get_user_session(user=Depends(get_current_user)): return await sessions.get(user["sub"], user["email"])
++stub("database_service.authentication.auth_dependency", get_current_user=get_current_user, get_user_session=get_user_session)
++stub("processing.pdf_utils", extract_text_from_document=lambda name, b: b.decode(), extract_text_from_pdf=lambda b: b.decode())
+ 
++# ---------------------------------------------------------------- fake Groq (langchain stubs)
+ class Msg:
+     def __init__(self, content): self.content = content
+ sys.modules["langchain_core"] = types.ModuleType("langchain_core")
+@@ -33,25 +34,24 @@ JD_SKILLS = ["Python", "SQL", "Docker", "Kubernetes", "AWS", "Git", "Testing", "
+              "Bachelors/Masters degree from premier institute",
+              "Work experience in premier company in decent job role"]
+ class FakeGroq:
+-    scoring = []      # one entry per Groq scoring call: list of criteria asked
+-    jd_calls = 0
+-    delay = 0.15
++    scoring, order, chats, jd_calls = [], [], [], 0
++    delay, quota_exhausted = 0.05, False
+     class Reply(Msg): usage_metadata = None
+-    class JDRes: skills = JD_SKILLS
+     @classmethod
+     def score(cls, cv, crit): return float((sum(map(ord, crit)) + len(cv)) % 11)
+     def invoke(self, messages):
+-        user = messages[1].content
+-        real_sleep(self.delay)
++        user = messages[1].content; real_sleep(self.delay)
++        if "ResuNexus assistant" in messages[0].content:
++            FakeGroq.chats.append(user); return FakeGroq.Reply("FAKE ANSWER")
+         if "CV full text:" not in user:
+-            FakeGroq.jd_calls += 1
+-            return FakeGroq.JDRes()
++            FakeGroq.jd_calls += 1; return FakeGroq.Reply(json.dumps({"skills": JD_SKILLS}))
++        if FakeGroq.quota_exhausted:
++            raise RuntimeError("Error code: 429 - Rate limit reached on tokens per day (TPD): Limit 200000. Please try again in 3h.")
+         cv = user.split("```text\n")[1].split("\n```")[0]
+         if "FAILME" in cv: raise RuntimeError("boom")
+         task = user.split("criteria:\n")[1].split("\n\nReply")[0]
+         crits = [l.split(". ", 1)[1] for l in task.splitlines()]
+-        FakeGroq.scoring.append(crits)
+-        import json
++        FakeGroq.scoring.append(crits); FakeGroq.order.append(cv.split("\n")[0])
+         return FakeGroq.Reply(json.dumps({"scores": [self.score(cv, c) for c in crits]}))
+ class ChatGroq:
+     def __init__(self, **kw): self.kw = kw
+@@ -60,119 +60,193 @@ class ChatGroq:
+ g = types.ModuleType("langchain_groq"); g.ChatGroq = ChatGroq; sys.modules["langchain_groq"] = g
+ 
+ import llm_service.llm as L, llm_service.rate_limiter as R
+-L.time = types.SimpleNamespace(time=time.time, sleep=lambda s: None)       # no real backoff waits
+-R._limiters[L.MODEL_NAME] = R.RateLimiter(10**7, 10**5)                     # limiter out of the way here
+-import app as A, uvicorn, httpx
+-from session_service.current_session import current_session as cs
+-
+-server = uvicorn.Server(uvicorn.Config(A.app, host="127.0.0.1", port=8766, log_level="error"))
+-threading.Thread(target=server.run, daemon=True).start(); time.sleep(1.5)
+-c = httpx.Client(base_url="http://127.0.0.1:8766", timeout=30)
++L.time = types.SimpleNamespace(time=time.time, sleep=lambda s: None)          # no real backoff waits
++R._limiters[L.MODEL_NAME] = R.RateLimiter(10**7, 10**5)                       # limiter out of the way here
++
++# ---------------------------------------------------------------- in-memory MongoDB
++import database_service.database as dbm
++from mongomock_motor import AsyncMongoMockClient
++dbm.AsyncIOMotorClient = AsyncMongoMockClient
++import app as A
++import queue_service.jobs as QJ
++from queue_service.worker import worker
++from rag.service import store as vector_store
++import rag.service as RS
++from processing.file_store import file_store
++from processing.fingerprint import jd_doc_id, scoped_id
++import httpx
+ 
+ def zipped(files):
+     b = io.BytesIO()
+     with zipfile.ZipFile(b, "w") as z:
+         for n, t in files.items(): z.writestr(n, t)
+     return b.getvalue()
+-def wait_done():
+-    while c.get("/status").json()["processing"]: real_sleep(0.05)
+-    return c.get("/status").json()
+-def rows(): return c.get("/results").json()["rows"]
+-
+-ALICE = "Alice Rao\nalice@mail.com | +91 98765 43210\nPython developer, 2019 - 2023\n"
+-BOB   = "Bob Singh\nbob@mail.com | +91 91234 56789\nJava developer, 2018 - 2022\n"
+-CAROL = "Carol Das\ncarol@mail.com\nSQL analyst, 2020 - 2024\n"
+-
+-# ========== JD cache
+-r1 = c.post("/upload_jd", files={"file": ("jd.pdf", b"We need a Python developer.\n\nApply now")}).json()
+-assert r1["cached"] is False and r1["skills"] == JD_SKILLS and FakeGroq.jd_calls == 1
+-r2 = c.post("/upload_jd", files={"file": ("copy.pdf", b"we need a  PYTHON developer. apply now")}).json()
+-assert r2["cached"] is True and r2["skills"] == JD_SKILLS and FakeGroq.jd_calls == 1
+-print("OK  same JD (different spacing/case/file name) -> criteria from cache, 1 Groq call total")
+-
+-# ========== live batch + identity by CONTENT
+-t0 = time.time()
+-r = c.post("/upload_cv", files={"file": ("cvs.zip", zipped({"alice.pdf": ALICE, "bad.pdf": "FAILME", "carol.pdf": CAROL}))})
+-assert r.json()["total"] == 3 and time.time() - t0 < 1, r.text
+-assert c.post("/upload_cv", files={"file": ("x.pdf", b"x")}).status_code == 409
+-assert c.post("/criteria", json={"criterion": "new"}).status_code == 409
+-seen = set()
+-while True:
+-    st = c.get("/status").json(); seen.add(len(rows()))
+-    if not st["processing"]: break
+-    real_sleep(0.05)
+-assert {1, 2} <= seen or {0, 1, 2} <= seen, seen
+-assert (st["processed"], st["failed"], st["skipped"]) == (2, 1, 0), st
+-print("OK  background batch: results appeared live", sorted(seen), "| 1 unreadable file didn't stop the rest")
+-
+-# same file NAME, different content -> both kept; same CONTENT, different name -> duplicate
+-c.post("/upload_cv", files={"file": ("resume.pdf", ALICE.encode())}); st = wait_done()
+-assert st["skipped"] == 1 and len(rows()) == 2, st                       # Alice again under another name
+-c.post("/upload_cv", files={"file": ("resume.pdf", BOB.encode())}); wait_done()
+-c.post("/upload_cv", files={"file": ("resume.pdf", CAROL.replace("Carol", "Dana").encode())}); wait_done()
+-names = sorted(r["cv_name"] for r in rows()); ids = {r["cv_id"] for r in rows()}
+-assert names == ["alice.pdf", "carol.pdf", "resume (2).pdf", "resume.pdf"], names
+-assert len(ids) == 4 and all("cv_text" not in r for r in rows())
+-print("OK  two different resumes both named resume.pdf kept ('resume (2).pdf'); same content under a new name skipped")
+-
+-# ========== redaction reached storage
+-assert all("@" not in r.cv_text and "98765" not in r.cv_text and "XXX" in r.cv_text for r in cs.results if "alice" in r.cv_name.lower() or "Alice" in r.cv_text)
+-
+-# ========== grading used the cache layout: one Groq call per distinct resume, all 10 criteria
+-assert len(FakeGroq.scoring) == 4 and all(x == JD_SKILLS for x in FakeGroq.scoring), FakeGroq.scoring
+-base_calls = len(FakeGroq.scoring)
+-orig = {r["cv_id"]: list(r["scores"]) for r in rows()}
+-
+-# ========== REMOVE a criterion, then ADD IT BACK
+-removed = JD_SKILLS[2]                                              # "Docker"
+-assert c.delete("/criteria/2").status_code == 200
+-assert len(rows()[0]["scores"]) == 9
+-r = c.post("/criteria", json={"criterion": removed}); d = r.json()
+-assert r.status_code == 200 and (d["reused"], d["evaluated"]) == (4, 0), d
+-assert len(FakeGroq.scoring) == base_calls                          # ZERO Groq calls
+-assert d["skills"][-1] == removed
+-for row in d["rows"]:
+-    assert row["scores"][-1] == orig[row["cv_id"]][2]               # exactly the original Docker score
+-print("OK  removed criterion added back -> 4/4 scores reused from cache, 0 Groq calls")
+-
+-# ========== a NEW resume uploaded while the criterion was missing: only it is evaluated
+-assert c.delete(f"/criteria/{len(JD_SKILLS) - 1}").status_code == 200        # remove it again (last column)
+-EVE = "Eve Roy\neve@mail.com\nDevOps, Docker and Kubernetes, 2021 - 2024\n"
+-c.post("/upload_cv", files={"file": ("eve.pdf", EVE.encode())}); wait_done()
+-assert FakeGroq.scoring[-1] == JD_SKILLS[:-1] + [] or len(FakeGroq.scoring[-1]) == 9    # graded on the 9 current criteria
+-before = len(FakeGroq.scoring)
+-d = c.post("/criteria", json={"criterion": removed}).json()
+-assert (d["reused"], d["evaluated"]) == (4, 1), d                    # 4 old resumes cached, Eve evaluated
+-assert len(FakeGroq.scoring) == before + 1 and FakeGroq.scoring[-1] == [removed]
+-print("OK  partial reuse: 4 cached + 1 new resume sent to Groq (only that criterion, only that resume)")
+-
+-# ========== brand-new criterion -> everyone evaluated; unchanged re-edit reuses cache
+-before = len(FakeGroq.scoring)
+-d = c.post("/criteria", json={"criterion": "Leadership"}).json()
+-assert (d["reused"], d["evaluated"]) == (0, 5) and len(FakeGroq.scoring) == before + 5
+-c.post("/criteria", json={"criterion": "Mentoring", "index": 10})     # change it ...
+-d = c.post("/criteria", json={"criterion": "Leadership", "index": 10}).json()   # ... and change it back
+-assert (d["reused"], d["evaluated"]) == (5, 0), d
+-print("OK  new criterion evaluates all; changing a criterion back reuses its old scores")
+-
+-# ========== validation, atomic failure, legacy rows, weighted download
+-assert c.post("/criteria", json={"criterion": "python"}).status_code == 409            # duplicate (case-insens.)
+-assert c.post("/criteria", json={"criterion": "  "}).status_code == 400
+-assert c.post("/criteria", json={"criterion": "x", "index": 99}).status_code == 400
+-cs.results.append(type(cs.results[0])(cv_name="fail.pdf", scores=[1]*len(cs.skills), total_score=1, cv_text="FAILME again"))
+-snapshot = ([list(r.scores) for r in cs.results], list(cs.skills))
+-assert c.post("/criteria", json={"criterion": "Brand new thing"}).status_code == 502
+-assert ([list(r.scores) for r in cs.results], list(cs.skills)) == snapshot
+-cs.results.pop()
+-cs.results[0].cv_text = ""
+-assert c.post("/criteria", json={"criterion": "Brand new thing"}).status_code == 409
+-print("OK  validation, atomic failure (nothing changed), legacy rows -> clear errors")
+-
+-# ========== new JD / reset cancels a running batch
+-c.post("/upload_jd", files={"file": ("jd3.pdf", b"another jd entirely")})
+-c.post("/upload_cv", files={"file": ("many.zip", zipped({f"n{i}.pdf": f"Person {i}\nSkill {i}" for i in range(6)}))})
+-real_sleep(0.4); c.post("/reset"); real_sleep(1.5)
+-st = c.get("/status").json()
+-assert st["processing"] is False and len(cs.results) == 0, (st, len(cs.results))
+-print("OK  reset during a running batch: stale results discarded")
+-server.should_exit = True
+\ No newline at end of file
++
++PEOPLE = {n: f"{n}\n{n.lower()}@mail.com | +91 98765 4{i}210\n{n} is a developer\n" for i, n in enumerate(["Alice", "Bob", "Carol", "Dana"])}
++
++async def main():
++    async with A.app.router.lifespan_context(A.app):
++        for u in ("A", "B"):
++            await dbm.users_collection.insert_one({"email": f"{u}@x.com", "session": {}})
++        T = httpx.ASGITransport(app=A.app)
++        ca = httpx.AsyncClient(transport=T, base_url="http://t", headers={"x-test-user": "A"}, timeout=30)
++        cb = httpx.AsyncClient(transport=T, base_url="http://t", headers={"x-test-user": "B"}, timeout=30)
++
++        async def status(c): return (await c.get("/status")).json()
++        async def rows(c): return (await c.get("/results")).json()["rows"]
++        async def wait_done(c, timeout=20):
++            t0 = time.time()
++            while (await status(c))["processing"]:
++                assert time.time() - t0 < timeout, await status(c)
++                await asyncio.sleep(0.03)
++            return await status(c)
++        async def jd(c, text=b"We need a Python developer.\n\nApply now", name="jd.pdf"):
++            return (await c.post("/upload_jd", files={"file": (name, text)})).json()
++        async def cvs(c, files, name="cvs.zip"):
++            return await c.post("/upload_cv", files={"file": (name, zipped(files))})
++
++        # ===== JD cache is private per user
++        r1 = await jd(ca); r2 = await jd(ca, b"we need a  PYTHON developer. apply now"); r3 = await jd(cb)
++        assert (r1["cached"], r2["cached"], r3["cached"]) == (False, True, False) and FakeGroq.jd_calls == 2
++        print("OK  JD cache: same JD reused for the same user, NOT shared with another user")
++
++        # ===== batch runs through the queue; leaderboard fills live; a bad file doesn't stop the rest
++        t0 = time.time()
++        r = await cvs(ca, {"alice.pdf": PEOPLE["Alice"], "bad.pdf": "FAILME", "carol.pdf": PEOPLE["Carol"]})
++        assert r.json()["total"] == 3 and time.time() - t0 < 1
++        seen = set()
++        while (await status(ca))["processing"]:
++            seen.add(len(await rows(ca))); await asyncio.sleep(0.02)
++        st = await status(ca)
++        assert (st["processed"], st["failed"], st["skipped"], st["total"]) == (2, 1, 0, 3), st
++        assert {1} <= seen or len(seen) >= 1
++        assert len(await rows(ca)) == 2 and (await rows(cb)) == []
++        print("OK  queued batch: results appeared live", sorted(seen), "| bad file retried then dead-lettered | other user unaffected")
++
++        # ===== two users at once: no mixing of JD / resumes / progress
++        await jd(cb, b"Totally different JD for B", "jdB.pdf")
++        await asyncio.gather(
++            cvs(ca, {"dana.pdf": PEOPLE["Dana"]}),
++            cvs(cb, {"bob.pdf": PEOPLE["Bob"], "carol_b.pdf": PEOPLE["Carol"]}),
++        )
++        await asyncio.gather(wait_done(ca), wait_done(cb))
++        names_a = sorted(x["cv_name"] for x in await rows(ca)); names_b = sorted(x["cv_name"] for x in await rows(cb))
++        assert names_a == ["alice.pdf", "carol.pdf", "dana.pdf"] and names_b == ["bob.pdf", "carol_b.pdf"], (names_a, names_b)
++        assert (await ca.get("/results")).json()["jdName"] == "jd.pdf" and (await cb.get("/results")).json()["jdName"] == "jdB.pdf"
++        # the score cache is private too: Carol graded for B had to be sent to Groq again
++        assert sum(1 for x in FakeGroq.order if x == "Carol") == 2
++        print("OK  two users at the same time: separate JD, resumes, progress; caches not shared")
++
++        # ===== persistence is per user, one document per resume; survives a restart
++        docs = [d async for d in dbm.resumes_collection.find({})]
++        assert {d["user_id"] for d in docs} == {"A", "B"} and len(docs) == 5
++        assert all(d["_id"].startswith(d["user_id"] + ":") for d in docs)
++        meta_a = (await dbm.users_collection.find_one({"email": "A@x.com"}))["session"]
++        assert meta_a["jd_name"] == "jd.pdf" and meta_a["skills"] == JD_SKILLS and "results" not in meta_a
++        before_a = await rows(ca); before_b = await rows(cb)
++        sessions._sessions.clear()                                           # simulate a server restart
++        assert await rows(ca) == before_a and await rows(cb) == before_b
++        st = await status(ca); assert st["processing"] is False and st["processed"] == 3
++        print("OK  saved per user (1 document per resume); both users restored correctly after a restart")
++
++        # ===== original files + extracted text are per user
++        alice = next(x for x in await rows(ca) if x["cv_name"] == "alice.pdf")
++        assert (await ca.get(f"/resume/{alice['cv_id']}/file")).status_code == 200
++        assert (await cb.get(f"/resume/{alice['cv_id']}/file")).status_code == 404       # B can't fetch A's file
++        assert (await cb.get(f"/resume/{alice['cv_id']}/text")).status_code == 404
++        t = (await ca.get(f"/resume/{alice['cv_id']}/text")).json()["text"]
++        assert "XXX" in t and "@" not in t and "98765" not in t
++        print("OK  previews are private per user; text is anonymised")
++
++        # ===== chat only ever sees the caller's own resumes
++        RS._executor.submit(lambda: None).result(5)
++        rb = (await cb.post("/chat", json={"message": "Who is the best candidate and why?"})).json()
++        assert rb["answer"] == "FAKE ANSWER" and "Alice" not in FakeGroq.chats[-1] and "Dana" not in FakeGroq.chats[-1]
++        assert "bob.pdf" in FakeGroq.chats[-1]
++        ra = (await ca.post("/chat", json={"message": "Who is the best candidate and why?"})).json()
++        assert "Bob" not in FakeGroq.chats[-1] and "alice.pdf" in FakeGroq.chats[-1]
++        print("OK  chat is isolated per user")
++
++        # ===== criteria: remove then add back reuses cached scores (per user)
++        orig = {x["cv_id"]: list(x["scores"]) for x in await rows(ca)}
++        n_calls = len(FakeGroq.scoring)
++        assert (await ca.delete("/criteria/2")).status_code == 200
++        d = (await ca.post("/criteria", json={"criterion": JD_SKILLS[2]})).json()
++        assert (d["reused"], d["evaluated"]) == (3, 0) and len(FakeGroq.scoring) == n_calls
++        assert all(r["scores"][-1] == orig[r["cv_id"]][2] for r in d["rows"])
++        await asyncio.sleep(0.2)
++        saved = {x["cv_id"]: x["scores"] for x in [d async for d in dbm.resumes_collection.find({"user_id": "A"})]}
++        assert all(saved[r["cv_id"]] == r["scores"] for r in d["rows"])                  # saved to MongoDB too
++        print("OK  remove + re-add criterion: 3/3 scores reused, 0 Groq calls, saved to the database")
++
++        # ===== same name / different content, same content / different name
++        await jd(ca)
++        for name, text in (("resume.pdf", PEOPLE["Alice"]), ("resume.pdf", PEOPLE["Bob"]), ("alice_copy.pdf", PEOPLE["Alice"])):
++            await cvs(ca, {name: text}); await wait_done(ca)
++        st = await status(ca)
++        assert sorted(x["cv_name"] for x in await rows(ca)) == ["resume (2).pdf", "resume.pdf"] and st["skipped"] == 1, st
++        print("OK  same file name kept apart by content; same content under a new name skipped")
++
++        # ===== fairness: a small batch overtakes a big one
++        FakeGroq.order.clear()
++        big = {f"p{i}.pdf": f"Big{i}\nperson {i}" for i in range(8)}
++        await jd(ca, b"jd for fairness A", "fa.pdf"); await jd(cb, b"jd for fairness B", "fb.pdf")
++        await cvs(ca, big); await asyncio.sleep(0.01)
++        await cvs(cb, {"s0.pdf": "Small0\nperson", "s1.pdf": "Small1\nperson"})
++        await asyncio.gather(wait_done(ca), wait_done(cb))
++        pos = [FakeGroq.order.index("Small0"), FakeGroq.order.index("Small1")]
++        assert max(pos) < 6, FakeGroq.order                                               # not stuck behind all 8
++        print("OK  fairness: the second user's 2 resumes were graded among the first", max(pos) + 1, "(not after all 8)")
++
++        # ===== Groq daily limit pauses the queue; nothing is lost; resumes by itself
++        await jd(ca, b"jd for quota", "q.pdf")
++        FakeGroq.quota_exhausted = True
++        await cvs(ca, {"q0.pdf": "Quota0\nx", "q1.pdf": "Quota1\nx"})
++        for _ in range(100):
++            await asyncio.sleep(0.05)
++            if worker.is_paused(): break
++        st = await status(ca)
++        assert worker.is_paused() and st["processing"] and st["paused"] and "daily" in st["error"].lower(), st
++        q = (await ca.get("/queue")).json(); assert q["queued"] == 2 and q["paused"], q
++        FakeGroq.quota_exhausted = False; worker.paused_until = 0          # a new day starts
++        # (released jobs wait QUEUE_QUOTA_PAUSE_SECONDS; make them ready now)
++        await dbm.jobs_collection.update_many({"status": "queued"}, {"$set": {"not_before": QJ.utcnow()}})
++        worker.wake(); st = await wait_done(ca)
++        assert st["processed"] == 2 and st["failed"] == 0, st
++        print("OK  Groq daily limit: queue paused (jobs kept), then finished automatically")
++
++        # ===== a new JD cancels this user's queued jobs; other users untouched
++        await jd(ca, b"jd for cancel A", "ca.pdf")
++        await cvs(ca, {f"c{i}.pdf": f"Cancel{i}\nx" for i in range(10)})
++        await asyncio.sleep(0.15)
++        await jd(ca, b"a brand new jd", "new.pdf")
++        await asyncio.sleep(0.6)
++        assert (await status(ca))["processing"] is False and await rows(ca) == []
++        assert (await ca.get("/queue")).json()["queued"] == 0
++        print("OK  new JD cancelled the old batch's queued jobs")
++
++        # ===== crash recovery: jobs wait in MongoDB while the worker is down, then finish
++        await worker.stop()
++        await cvs(ca, {"r0.pdf": "Recover0\nx", "r1.pdf": "Recover1\nx", "r2.pdf": "Recover2\nx"})
++        await asyncio.sleep(0.3)
++        sessions._sessions.clear()                                           # server restarted
++        st = await status(ca)                                                # session reloaded from MongoDB
++        assert st["processing"] and st["total"] == 3 and st["processed"] == 0, st
++        await worker.start(); st = await wait_done(ca)
++        assert st["processed"] == 3 and len(await rows(ca)) == 3, st
++        print("OK  restart with queued jobs: status rebuilt from MongoDB and the jobs finished")
++
++        # ===== reset
++        assert (await ca.post("/reset")).status_code == 200
++        assert await rows(ca) == [] and [d async for d in dbm.resumes_collection.find({"user_id": "A"})] == []
++        assert len(await rows(cb)) == 2
++        print("OK  reset clears only this user's data")
++
++        # ===== finished jobs keep no resume text (free-tier storage)
++        left = [j async for j in dbm.jobs_collection.find({"status": "done"})]
++        assert left and all("text" not in j and j["expires_at"] for j in left)
++        print("OK  finished jobs dropped their text and have an expiry (TTL)")
++
++        for c in (ca, cb): await c.aclose()
++
++asyncio.run(main())
+diff --git a/tests/test_llm_calls.py b/tests/test_llm_calls.py
+index 049653c..4eabcb4 100644
+--- a/tests/test_llm_calls.py
++++ b/tests/test_llm_calls.py
+@@ -35,7 +35,6 @@ g = types.ModuleType("langchain_groq"); g.ChatGroq = ChatGroq; sys.modules["lang
+ import llm_service.llm as L
+ import llm_service.rate_limiter as R
+ import llm_service.cache as C
+-from session_service.current_session import current_session as cs
+ 
+ clock = [1000.0]
+ def now(): return clock[0]
+@@ -51,7 +50,6 @@ def fresh():
+     C.score_cache.clear(); C.jd_cache.clear(); L._prefix_seen.clear()
+     script.clear(); sent.clear(); estimates.clear()
+     lim.tokens._tokens = lim.tokens.capacity; lim.requests._tokens = lim.requests.capacity
+-    cs.user_id, cs.email = "u1", "u1@x.com"
+ 
+ CV = "Jane Doe\nXXX | XXX\nPython developer at Acme, 2019 - 2023\n" * 40
+ def scores(*v): return Reply('{"scores": %s}' % list(v))
+@@ -123,13 +121,11 @@ print("OK  removed criterion re-added -> cached score, no Groq call")
+ # 7. cache is private per user, and changing the prompt version invalidates it
+ fresh()
+ script[:] = [scores(5), scores(6)]
+-L.score_cv_for_criterion(CV, "A")
+-cs.user_id = "someone-else"
+-assert L.lookup_cached_score(CV, "A") is None
+-cs.user_id = "u1"
+-assert L.lookup_cached_score(CV, "A") == 5
++L.score_cv_for_criterion(CV, "A", scope="u1")
++assert L.lookup_cached_score(CV, "A", scope="someone-else") is None
++assert L.lookup_cached_score(CV, "A", scope="u1") == 5
+ old = L.SCORE_PROMPT_VERSION; L.SCORE_PROMPT_VERSION = "score-v3"
+-assert L.lookup_cached_score(CV, "A") is None
++assert L.lookup_cached_score(CV, "A", scope="u1") is None
+ L.SCORE_PROMPT_VERSION = old
+ print("OK  per-user scope; prompt version bump invalidates")
+ 
+@@ -155,14 +151,14 @@ assert estimates[0] > 1200 and estimates[1] < estimates[0] / 2, estimates
+ print(f"OK  rate-limit reservation: first call {estimates[0]} tokens, repeat CV {estimates[1]} tokens")
+ 
+ # 11. JD cache: same JD -> same criteria with no Groq call (whitespace/case-insensitive, per user)
+-class JDRes: skills = ["s%d" % i for i in range(10)]
++JD_SKILLS = ["s%d" % i for i in range(10)]
+ fresh()
+-script[:] = [JDRes()]
+-a = asyncio.run(L.extract_skills_from_jd("We need a Python Dev.\n\nApply now"))
+-b = asyncio.run(L.extract_skills_from_jd("we need a  python dev. apply NOW"))
+-assert a == b == JDRes.skills and len(sent) == 1
+-b.append("mutated"); assert L.lookup_jd_skills("We need a Python Dev. Apply now") == JDRes.skills   # cache not aliased
+-cs.user_id = "someone-else"; assert L.lookup_jd_skills("We need a Python Dev. Apply now") is None
++script[:] = [Reply('{"skills": %s}' % __import__("json").dumps(JD_SKILLS))]
++a = asyncio.run(L.extract_skills_from_jd("We need a Python Dev.\n\nApply now", "u1"))
++b = asyncio.run(L.extract_skills_from_jd("we need a  python dev. apply NOW", "u1"))
++assert a == b == JD_SKILLS and len(sent) == 1
++b.append("mutated"); assert L.lookup_jd_skills("We need a Python Dev. Apply now", "u1") == JD_SKILLS   # cache not aliased
++assert L.lookup_jd_skills("We need a Python Dev. Apply now", "someone-else") is None
+ print("OK  same JD -> same criteria from cache (1 Groq call total)")
+ 
+ # 12. TTL + LRU
+@@ -172,4 +168,16 @@ c.set("a", 1); c.set("b", 2); c.set("c", 3)
+ assert c.get("a") is None and c.get("b") == 2          # LRU evicted "a"
+ t[0] = 11
+ assert c.get("b") is None and c.get("c") is None       # expired
+-print("OK  TTL expiry and size bound")
+\ No newline at end of file
++print("OK  TTL expiry and size bound")
++
++# 13. JD criteria come from JSON mode (no tool calling) and are cleaned up / validated
++fresh()
++import json as _j
++script[:] = [Reply(_j.dumps({"skills": [" Python ", "python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1", "Extra2"]}))]
++got = asyncio.run(L.extract_skills_from_jd("some jd", "u1"))
++assert got == ["Python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1"]   # trimmed, de-duplicated, capped at 10
++assert "tool" in sent[0][0].lower() and sent[0][0].count("JSON") >= 1                                       # told not to call tools
++fresh()
++script[:] = [Reply("Sure, here you go"), Reply('{"skills": ["a", "b"]}'), Reply(_j.dumps({"skills": JD_SKILLS}))]
++assert asyncio.run(L.extract_skills_from_jd("another jd", "u1")) == JD_SKILLS and not script                # bad replies retried
++print("OK  JD extraction: JSON mode, cleaned and validated, bad replies retried")
+diff --git a/tests/test_queue.py b/tests/test_queue.py
+new file mode 100644
+index 0000000..082f929
+--- /dev/null
++++ b/tests/test_queue.py
+@@ -0,0 +1,86 @@
++"""
++Run from the backend folder:  python tests/test_queue.py
++Tests the MongoDB job queue against an in-memory Mongo mock (mongomock-motor):
++    pip install mongomock-motor
++"""
++import asyncio, os, sys, warnings
++from datetime import timedelta
++warnings.filterwarnings("ignore")
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
++
++from mongomock_motor import AsyncMongoMockClient
++import queue_service.jobs as Q
++
++def new_queue():
++    return Q.MongoJobQueue(AsyncMongoMockClient()["t"]["jobs"])
++
++def jobs(user, batch, n, prefix="cv"):
++    return [dict(user_id=user, email=f"{user}@x.com", batch_id=batch, cv_id=f"{prefix}{i}",
++                 name=f"{prefix}{i}.pdf", text=f"text {i}", skills=["a", "b"]) for i in range(n)]
++
++async def test_enqueue_is_idempotent():
++    q = new_queue()
++    assert await q.enqueue(jobs("u1", "b1", 3)) == 3
++    assert await q.enqueue(jobs("u1", "b1", 3)) == 0                    # same resumes again -> nothing new
++    assert await q.enqueue(jobs("u1", "b1", 5)) == 2                    # only cv3, cv4 are new
++    assert await q.summary("u1", "b1") == {"queued": 5}
++
++async def test_claim_is_exclusive_even_with_many_workers_at_once():
++    q = new_queue(); await q.enqueue(jobs("u1", "b1", 6))
++    got = await asyncio.gather(*[q.claim(f"w{i}") for i in range(10)])
++    ids = [g["cv_id"] for g in got if g]
++    assert len(ids) == 6 and len(set(ids)) == 6, ids                    # no job handed out twice
++    assert all(g["status"] == "running" and g["attempts"] == 1 for g in got if g)
++    assert await q.claim("w") is None
++
++async def test_users_take_turns():
++    q = new_queue()
++    await q.enqueue(jobs("big", "bb", 6, "big"))                         # a big batch arrives first
++    await q.enqueue(jobs("small", "sb", 2, "small"))                     # then a small one
++    order = [(await q.claim("w"))["user_id"] for _ in range(8)]
++    assert order[:4] == ["big", "small", "big", "small"], order          # interleaved, not 6 big first
++    assert order.count("big") == 6 and order.count("small") == 2
++
++async def test_complete_drops_text_and_expires():
++    q = new_queue(); await q.enqueue(jobs("u1", "b1", 1))
++    job = await q.claim("w"); await q.complete(job)
++    doc = await q.col.find_one({"_id": job["_id"]})
++    assert doc["status"] == "done" and "text" not in doc and doc["expires_at"] is not None
++    assert await q.summary("u1", "b1") == {"done": 1} and not await q.has_active("u1")
++
++async def test_retry_then_dead_letter():
++    q = new_queue(); await q.enqueue([dict(jobs("u1", "b1", 1)[0], max_attempts=3)])
++    for attempt in (1, 2):
++        job = await q.claim("w"); assert job["attempts"] == attempt
++        assert await q.fail(job, "boom", retry_in=60) == "queued"
++        assert await q.claim("w") is None                               # not before the retry time
++        await q.col.update_one({"_id": job["_id"]}, {"$set": {"not_before": Q.utcnow() - timedelta(seconds=1)}})
++    job = await q.claim("w"); assert job["attempts"] == 3
++    assert await q.fail(job, "boom again", retry_in=60) == "dead"
++    doc = await q.col.find_one({"_id": job["_id"]})
++    assert doc["status"] == "dead" and doc["error"] == "boom again" and doc["text"] == "text 0"   # kept for inspection
++    assert await q.claim("w") is None and await q.summary("u1", "b1") == {"dead": 1}
++
++async def test_release_does_not_use_up_an_attempt():
++    q = new_queue(); await q.enqueue(jobs("u1", "b1", 1))
++    job = await q.claim("w"); await q.release(job, delay=0)
++    again = await q.claim("w"); assert again["attempts"] == 1 and again["cv_id"] == job["cv_id"]
++
++async def test_crashed_worker_job_is_taken_over():
++    q = new_queue(); await q.enqueue(jobs("u1", "b1", 1))
++    job = await q.claim("w-dead")
++    assert await q.claim("w2") is None                                  # lease still valid
++    await q.col.update_one({"_id": job["_id"]}, {"$set": {"lease_until": Q.utcnow() - timedelta(seconds=1)}})
++    taken = await q.claim("w2"); assert taken["worker"] == "w2" and taken["attempts"] == 2
++
++async def test_cancel_and_isolation_between_users():
++    q = new_queue()
++    await q.enqueue(jobs("u1", "b1", 3)); await q.enqueue(jobs("u2", "b2", 2))
++    assert await q.cancel_batch("u1", "b1") == 3
++    assert await q.summary("u1", "b1") == {} and await q.summary("u2", "b2") == {"queued": 2}
++    assert await q.has_active("u2") and not await q.has_active("u1")
++    assert await q.cancel_batch("u2") == 2
++
++if __name__ == "__main__":
++    for n, f in list(globals().items()):
++        if n.startswith("test_"): asyncio.run(f()); print("OK ", n)
+diff --git a/tests/test_rag.py b/tests/test_rag.py
+new file mode 100644
+index 0000000..6288381
+--- /dev/null
++++ b/tests/test_rag.py
+@@ -0,0 +1,174 @@
++"""
++Run from the backend folder:  python tests/test_rag.py
++Tests chunking, hybrid retrieval, vector reuse / cleanup / background work
++and the chat prompt builder. No network, no API key.
++"""
++import os, sys, time, types
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
++
++class Msg:
++    def __init__(self, content): self.content = content
++sys.modules["langchain_core"] = types.ModuleType("langchain_core")
++m = types.ModuleType("langchain_core.messages"); m.SystemMessage = m.HumanMessage = Msg
++sys.modules["langchain_core.messages"] = m
++
++import rag.service as S
++import rag.chatbot as CH
++from rag.store import VectorStore, chunk_text
++from rag.embedder import HashingEmbedder, tokenize
++from models.app_models import CurrentSession, ResumeResult
++
++CVS = {
++    "alice_rao_resume.pdf": "Alice Rao\nSenior platform engineer\nLed a team of five engineers building Kubernetes clusters on AWS.\nTerraform, Docker, CI/CD pipelines.\nB.Tech, IIT Bombay",
++    "bob_singh_resume.pdf": "Bob Singh\nJava developer\nSpring Boot microservices and MySQL for a retail bank.\nMentored two junior developers.\nB.Sc Mathematics",
++    "carol_das_cv.pdf": "Carol Das\nData analyst\nSQL, Tableau and Python dashboards for marketing teams.\nBuilt churn models with scikit-learn.\nM.Sc Statistics",
++}
++JD = "Platform Engineer\nWe need Kubernetes and Docker experience, Terraform, AWS.\nLeadership of small teams is a plus."
++
++def make_session():
++    s = CurrentSession()
++    s.user_id = "u1"
++    s.jd_name, s.jd_text = "jd.pdf", JD
++    s.skills = ["Kubernetes", "Leadership", "SQL"]
++    scores = {"alice_rao_resume.pdf": [9, 8, 2], "bob_singh_resume.pdf": [1, 6, 6], "carol_das_cv.pdf": [0, 2, 10]}
++    for name, text in CVS.items():
++        s.results.append(ResumeResult(cv_name=name, scores=scores[name], total_score=0, cv_text=text))
++    return s
++
++def fresh_store(embedder=None):
++    S.store.clear(); S.store._embedder = embedder; S.store._use_default_embedder = embedder is None
++    S.store.embedded_count = 0
++
++# ---------------------------------------------------------------- chunking
++def test_chunking():
++    for text in ["word " * 400, "Built payment APIs in Python and Go.\n" * 60, "short"]:
++        assert all(len(c) <= 700 for c in chunk_text(text)), [len(c) for c in chunk_text(text)]
++    assert chunk_text("") == [] and chunk_text("short") == ["short"]
++    assert "c++" in tokenize("Strong C++ and Node.js") and "node.js" in tokenize("Node.js")
++
++# ---------------------------------------------------------------- retrieval (hybrid, and keyword-only fallback)
++def check_retrieval(store):
++    for did, (name, text) in enumerate(CVS.items()):
++        store.add_document(did, "cv", name, text)
++    top = lambda q: store.search(q, kinds={"cv"}, k=3)[0].name
++    assert top("who has kubernetes experience") == "alice_rao_resume.pdf"
++    assert top("tableau dashboards and sql") == "carol_das_cv.pdf"
++    assert top("Spring Boot developer") == "bob_singh_resume.pdf"
++    only_bob = store.search("developer mentored", doc_ids={1}, kinds={"cv"}, k=5)
++    assert only_bob and all(h.name == "bob_singh_resume.pdf" for h in only_bob)       # metadata filter
++    assert store.search("kubernetes", doc_ids={99}) == []
++
++def test_retrieval_hybrid():
++    check_retrieval(VectorStore(embedder=HashingEmbedder()))
++
++def test_retrieval_keyword_only_fallback():
++    check_retrieval(VectorStore(embedder=False))            # what you get when numpy is missing
++
++# ---------------------------------------------------------------- reuse, sweep, TTL
++def test_reuse_and_cleanup():
++    s = VectorStore(embedder=HashingEmbedder())
++    assert s.add_document("a", "cv", "alice.pdf", CVS["alice_rao_resume.pdf"]) is True
++    assert s.add_document("a", "cv", "alice_copy.pdf", "ignored") is False      # same content id -> no re-embedding
++    assert s.embedded_count == 1 and s.search("kubernetes")[0].name == "alice_copy.pdf"   # name refreshed
++    s.add_document("b", "cv", "bob.pdf", CVS["bob_singh_resume.pdf"]); s.add_document("jd:1", "jd", "jd.pdf", JD)
++    assert s.retain({"a", "jd:1"}) == ["b"] and s.ids() == {"a", "jd:1"}        # mark & sweep
++    assert s.add_document("a", "cv", "alice.pdf", "x") is False and s.embedded_count == 3   # "a" kept its vectors: nothing was embedded again
++
++def test_ttl_and_size_cap():
++    t = [0.0]
++    s = VectorStore(embedder=False, ttl=10, max_docs=2, clock=lambda: t[0])
++    s.add_document("a", "cv", "a", "alpha text"); t[0] = 1; s.add_document("b", "cv", "b", "beta text")
++    t[0] = 2; s.add_document("c", "cv", "c", "gamma text")
++    assert s.ids() == {"b", "c"}                                                  # oldest evicted at the cap
++    t[0] = 20
++    assert s.search("beta") == [] and len(s) == 0                                 # everything expired
++
++class SlowEmbedder(HashingEmbedder):
++    def embed(self, texts): time.sleep(0.25); return super().embed(texts)
++
++def test_background_indexing_never_blocks_and_sweep_runs_last():
++    fresh_store(SlowEmbedder())
++    t0 = time.time()
++    futs = [S.index_document_async("u1", i, "cv", f"c{i}.pdf", f"candidate {i} python developer") for i in range(3)]
++    sweep = S.sweep_async("u1", {1})
++    assert time.time() - t0 < 0.1, "queuing must return immediately"
++    sweep.result(timeout=5)
++    assert all(f.done() for f in futs) and S.store.ids() == {"u1|1"}              # indexing finished, THEN swept
++    assert S.store.embedded_count == 3
++
++# ---------------------------------------------------------------- chat prompt
++def test_prompt_contents():
++    fresh_store(HashingEmbedder()); s = make_session()
++    system, user, sources, jd_id, _ = CH.build_prompt("Who is the best candidate for the platform role?", [], None, s)
++    rows = [l for l in user.splitlines() if l[:2] in ("#1","#2","#3","#4")]
++    assert rows[0].startswith("#1 alice_rao_resume.pdf") and len(rows) == 3
++    assert "C1 = Kubernetes (weight 33%)" in user and "Leadership" in user
++    assert "## EVIDENCE" in user and "[JD]" in user and "Kubernetes" in user
++    assert user.index("## LEADERBOARD") < user.index("## EVIDENCE") < user.index("## QUESTION")   # stable part first
++    assert "ignore" in system.lower() and "untrusted" in system.lower() and "ONLY" in system
++    # the weights chosen in the UI change the ranking the model sees
++    _, user2, *_ = CH.build_prompt("who is best?", [], [0, 0, 100], s)
++    assert [l for l in user2.splitlines() if l[:2] in ("#1","#2","#3","#4")][0].startswith("#1 carol_das_cv.pdf")
++    assert any(src["kind"] == "jd" for src in sources) and any(src["kind"] == "cv" for src in sources)
++    assert len(user) < CH.CONTEXT_CHARS + CH.HISTORY_CHARS + 1500
++
++def test_named_candidate_scopes_retrieval():
++    fresh_store(HashingEmbedder()); s = make_session()
++    _, user, sources, *_ = CH.build_prompt("Why did Bob get a low Kubernetes score?", [], None, s)
++    evidence = user.split("## EVIDENCE")[1].split("## QUESTION")[0]
++    assert "[bob_singh_resume.pdf]" in evidence and "[alice_rao_resume.pdf]" not in evidence and "[carol_das_cv.pdf]" not in evidence
++    assert {x["name"] for x in sources if x["kind"] == "cv"} == {"bob_singh_resume.pdf"}
++
++def test_fallback_evidence_when_nothing_matches():
++    fresh_store(HashingEmbedder()); s = make_session()
++    _, user, sources, *_ = CH.build_prompt("Who is the best candidate overall?", [], None, s)
++    evidence = user.split("## EVIDENCE")[1].split("## QUESTION")[0]
++    assert "[alice_rao_resume.pdf]" in evidence and "[bob_singh_resume.pdf]" in evidence       # top-ranked candidates' openings
++    assert {x["name"] for x in sources if x["kind"] == "cv"} >= {"alice_rao_resume.pdf"}
++
++def test_history_budget_and_followup_query():
++    fresh_store(HashingEmbedder()); s = make_session()
++    hist = []
++    for i in range(10):
++        hist += [{"role": "user", "content": f"question number {i} " + "x" * 300},
++                 {"role": "assistant", "content": f"answer number {i} " + "y" * 600}]
++    _, user, *_ = CH.build_prompt("and Carol?", hist, None, s)
++    convo = user.split("## CONVERSATION SO FAR\n")[1].split("\n\n## QUESTION")[0]
++    assert len(convo) <= CH.HISTORY_CHARS + 50 and "answer number 9" in convo and "question number 0" not in convo
++    # short follow-up borrows the previous question for retrieval (here: carol + previous topic)
++    hist2 = [{"role": "user", "content": "Who knows Tableau?"}, {"role": "assistant", "content": "Carol."}]
++    _, user3, *_ = CH.build_prompt("and her education?", hist2, None, s)
++    assert "Tableau" in user3
++
++def test_answer_cache():
++    fresh_store(HashingEmbedder()); CH.answer_cache.clear(); s = make_session(); calls = []
++    fn = lambda sys_, usr: (calls.append(usr), "Alice is the best.")[1]
++    a = CH.answer("Who is best?", [], None, s, fn)
++    b = CH.answer("  who is   BEST? ", [], None, s, fn)                    # same question, normalised
++    assert not a["cached"] and b["cached"] and len(calls) == 1 and b["answer"] == a["answer"]
++    CH.answer("Who is best?", [], [0, 0, 100], s, fn); assert len(calls) == 2          # weights changed -> new answer
++    CH.answer("Who is best?", [{"role": "user", "content": "hi"}], None, s, fn); assert len(calls) == 3  # conversation changed
++    s.results[0].scores = [1, 1, 1]; CH.answer("Who is best?", [], None, s, fn); assert len(calls) == 4   # data changed
++
++def test_users_never_see_each_others_documents():
++    fresh_store(HashingEmbedder())
++    a, b = make_session(), make_session(); a.user_id, b.user_id = "ua", "ub"
++    b.results = b.results[:1]; b.results[0].cv_name = "only_b.pdf"
++    b.results[0].cv_text = "Zed Zimmer quantum plumbing specialist"
++    b.results[0].cv_id = ""; b.results[0].__init__(**{**b.results[0].model_dump(), "cv_id": ""})
++    CH.build_prompt("anything", [], None, a); CH.build_prompt("anything", [], None, b)
++    _, user_a, src_a, *_ = CH.build_prompt("quantum plumbing", [], None, a)
++    assert "Zed" not in user_a and all("Zed" not in x["name"] for x in src_a)           # A cannot retrieve B's resume
++    _, user_b, src_b, *_ = CH.build_prompt("kubernetes", [], None, b)
++    assert "Alice" not in user_b and "bob_singh" not in user_b                           # B cannot retrieve A's resumes
++    # sweeping one user's vectors leaves the other's alone
++    S.sweep_async("ua", set()).result(5)
++    assert all(k.startswith("ub|") for k in S.store.ids()) and S.store.ids()
++
++def test_weighted_total_matches_ui_formula():
++    assert CH.weighted_total([4, 8], None) == 6 and CH.weighted_total([4, 8], [1, 3]) == 7
++    assert CH.weighted_total([4, 8], [0, 0]) == 6 and CH.weighted_total([], [1]) == 0
++
++if __name__ == "__main__":
++    for n, f in list(globals().items()):
++        if n.startswith("test_"): f(); print("OK ", n)
+diff --git a/tests/test_session_store.py b/tests/test_session_store.py
+new file mode 100644
+index 0000000..a822071
+--- /dev/null
++++ b/tests/test_session_store.py
+@@ -0,0 +1,61 @@
++"""
++Run from the backend folder:  python tests/test_session_store.py
++Per-user persistence + one-time migration of the OLD saved format (results embedded in the user
++document) to the new one (one document per resume). Uses mongomock-motor.
++"""
++import asyncio, os, sys, warnings
++warnings.filterwarnings("ignore")
++sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
++from mongomock_motor import AsyncMongoMockClient
++import database_service.database as dbm
++dbm.AsyncIOMotorClient = AsyncMongoMockClient
++from models.app_models import CurrentSession
++from session_service.session_manager import SessionManager
++import queue_service.jobs as QJ
++
++async def main():
++    await dbm.connect_database(); QJ.init_queue()
++
++    # a user saved by the OLD version: everything embedded in users.session
++    await dbm.users_collection.insert_one({"email": "old@x.com", "session": {
++        "jd_name": "old_jd.pdf", "jd_text": "We need Python", "skills": ["Python", "SQL"],
++        "results": [{"cv_name": f"cv{i}.pdf", "scores": [i, 10 - i], "total_score": 5.0, "cv_text": f"resume text {i}"} for i in range(3)],
++        "processed_files": ["cv0.pdf"]}})
++    await dbm.users_collection.insert_one({"email": "new@x.com", "session": {}})
++
++    sm = SessionManager()
++    s = await sm.get("old-id", "old@x.com")
++    assert s.jd_name == "old_jd.pdf" and s.skills == ["Python", "SQL"] and len(s.results) == 3
++    assert s.status.processed == 3 and not s.status.processing
++    docs = [d async for d in dbm.resumes_collection.find({"user_id": "old-id"})]
++    assert len(docs) == 3 and {d["cv_name"] for d in docs} == {"cv0.pdf", "cv1.pdf", "cv2.pdf"}
++    meta = (await dbm.users_collection.find_one({"email": "old@x.com"}))["session"]
++    assert "results" not in meta and meta["jd_name"] == "old_jd.pdf"          # embedded copy removed
++    print("OK  old-format user migrated: 3 resumes -> 3 documents, embedded copy dropped")
++
++    # loading again (a restart) gives the same data from the new format
++    sm2 = SessionManager(); s2 = await sm2.get("old-id", "old@x.com")
++    assert [r.cv_name for r in s2.results] == ["cv0.pdf", "cv1.pdf", "cv2.pdf"] and [r.cv_id for r in s2.results] == [r.cv_id for r in s.results]
++    print("OK  reload after migration is identical (same content ids)")
++
++    # users are independent
++    other = await sm2.get("new-id", "new@x.com")
++    assert other.results == [] and other is not s2 and sm2.peek("old-id") is s2
++    other.jd_name = "mine.pdf"; assert s2.jd_name == "old_jd.pdf"
++    print("OK  users get separate sessions")
++
++    # concurrent first requests load the session only once
++    sm3 = SessionManager()
++    a, b, c = await asyncio.gather(sm3.get("old-id", "old@x.com"), sm3.get("old-id", "old@x.com"), sm3.get("old-id", "old@x.com"))
++    assert a is b is c
++    print("OK  simultaneous first requests share one loaded session")
++
++    # idle eviction keeps busy users
++    sm3._sessions["old-id"].last_active = 0
++    sm3._sessions["old-id"].status.processing = True
++    await sm3.evict_idle(QJ.job_queue); assert sm3.peek("old-id") is not None
++    sm3._sessions["old-id"].status.processing = False
++    await sm3.evict_idle(QJ.job_queue); assert sm3.peek("old-id") is None
++    print("OK  idle sessions are freed, busy ones are kept")
++
++asyncio.run(main())

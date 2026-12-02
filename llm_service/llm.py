@@ -8,7 +8,6 @@ from typing import List, Tuple
 import logging
 import threading
 
-from  models.app_models import JDExtractionOutput
 from  processing.fingerprint import fingerprint
 from  llm_service.cache import (
     jd_cache,
@@ -43,7 +42,7 @@ MODEL_NAME = os.getenv(
 
 # Bump a version whenever the matching prompt/rubric changes: cached results
 # made with the old prompt then simply stop matching.
-JD_PROMPT_VERSION = "jd-v1"
+JD_PROMPT_VERSION = "jd-v2"
 SCORE_PROMPT_VERSION = "score-v2"
 
 MAX_ATTEMPTS = 5
@@ -136,19 +135,47 @@ def _call_groq(invoke, estimated_tokens: int, model: str = None, validate=None):
     raise last_error
 
 
-def lookup_jd_skills(jd_text: str):
+def _parse_skills(text: str) -> List[str]:
+    """The criteria list from the model's JSON reply: trimmed, unique, at most 10."""
+
+    try:
+        data = json.loads(text)
+    except Exception:
+        raise ValueError(f"Reply was not valid JSON: {str(text)[:120]!r}")
+
+    items = data.get("skills") if isinstance(data, dict) else data
+
+    if not isinstance(items, list):
+        raise ValueError("No 'skills' list in the reply")
+
+    skills, seen = [], set()
+
+    for item in items:
+        name = str(item.get("skill", item.get("name", "")) if isinstance(item, dict) else item).strip()
+        if name and name.casefold() not in seen:
+            seen.add(name.casefold())
+            skills.append(name)
+
+    if len(skills) < 5:
+        raise ValueError(f"Too few criteria returned ({len(skills)})")
+
+    return skills[:10]
+
+
+def lookup_jd_skills(jd_text: str, scope: str = ""):
     """Criteria previously extracted from this exact JD (whitespace/case-insensitive), or None."""
 
-    hit = jd_cache.get(jd_key(JD_PROMPT_VERSION, MODEL_NAME, jd_text))
+    hit = jd_cache.get(jd_key(scope, JD_PROMPT_VERSION, MODEL_NAME, jd_text))
 
     return list(hit) if hit is not None else None
 
 
 async def extract_skills_from_jd(
     jd_text: str,
+    scope: str = "",
 ) -> List[str]:
 
-    cached = lookup_jd_skills(jd_text)
+    cached = lookup_jd_skills(jd_text, scope)
 
     if cached is not None:
         return cached
@@ -160,7 +187,9 @@ async def extract_skills_from_jd(
         "Apart from these 8 skills there will be two additional skills.\n"
         "One of them is exactly : 'Bachelors/Masters degree from premier institute'.\n"
         "The other one is exactly: 'Work experience in premier company in decent job role'.\n"
-        "Finally, return exactly 10 unique skills in JSON format ONLY, with no extra text."
+        "Finally, return exactly 10 unique skills as JSON only, in exactly this form: "
+        '{"skills": ["skill 1", "skill 2", ..., "skill 10"]}. '
+        "Do not call any tools and add no extra text."
     )
 
     user_prompt = (
@@ -171,26 +200,27 @@ async def extract_skills_from_jd(
         "Extract the 10 most important required skills.\n"
         "Return JSON only."
     )
-    structured_llm = llm.with_structured_output(
-        JDExtractionOutput
-    )
-
     messages = [
         SystemMessage(content=system_prompt),
         HumanMessage(content=user_prompt)
     ]
 
+    # JSON mode (no tool calling): avoids Groq's "tool call validation failed" errors
+    client = _scoring_llm(MODEL_NAME)
+
     # run in a worker thread so waiting for the rate limiter never
     # blocks the server's event loop
-    result = await asyncio.to_thread(
+    reply = await asyncio.to_thread(
         _call_groq,
-        lambda: structured_llm.invoke(messages),
+        lambda: client.invoke(messages),
         _estimate_tokens(system_prompt, user_prompt, output_tokens=500),
+        MODEL_NAME,
+        lambda r: _parse_skills(r.content),     # unusable output -> retried
     )
 
-    skills = list(result.skills)
+    skills = _parse_skills(reply.content)
 
-    jd_cache.set(jd_key(JD_PROMPT_VERSION, MODEL_NAME, jd_text), tuple(skills))
+    jd_cache.set(jd_key(scope, JD_PROMPT_VERSION, MODEL_NAME, jd_text), tuple(skills))
 
     return skills
 
@@ -363,11 +393,12 @@ def _score_with_groq(cv_text: str, cv_hash: str, criteria: List[str], model: str
     return _parse_scores(reply.content, n)
 
 
-def lookup_cached_score(cv_text: str, criterion: str, model: str = None):
+def lookup_cached_score(cv_text: str, criterion: str, model: str = None, scope: str = ""):
     """Cached score for (this CV content, this criterion), or None."""
 
     return score_cache.get(
         score_key(
+            scope,
             SCORE_PROMPT_VERSION,
             model or CRITERION_MODEL or MODEL_NAME,
             fingerprint(cv_text),
@@ -378,7 +409,8 @@ def lookup_cached_score(cv_text: str, criterion: str, model: str = None):
 
 def score_cv_against_skills(
     cv_text: str,
-    skills: List[str]
+    skills: List[str],
+    scope: str = "",
 ) -> Tuple[List[float], float]:
     """
     Score a CV on all `skills`. Scores already in the cache (same CV content,
@@ -390,7 +422,7 @@ def score_cv_against_skills(
 
     for i, skill in enumerate(skills):
         scores[i] = score_cache.get(
-            score_key(SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skill)
+            score_key(scope, SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skill)
         )
 
     missing = [i for i, sc in enumerate(scores) if sc is None]
@@ -404,7 +436,7 @@ def score_cv_against_skills(
         for i, value in zip(missing, fresh):
             scores[i] = value
             score_cache.set(
-                score_key(SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skills[i]),
+                score_key(scope, SCORE_PROMPT_VERSION, MODEL_NAME, cv_hash, skills[i]),
                 value,
             )
 
@@ -418,13 +450,14 @@ def score_cv_against_skills(
 
 def score_cv_for_criterion(
     cv_text: str,
-    criterion: str
+    criterion: str,
+    scope: str = "",
 ) -> float:
     """Score one CV against ONE criterion (0-10), using the cache when possible."""
 
     model = CRITERION_MODEL or MODEL_NAME
 
-    cached = lookup_cached_score(cv_text, criterion, model)
+    cached = lookup_cached_score(cv_text, criterion, model, scope)
 
     if cached is not None:
         return cached
@@ -434,7 +467,7 @@ def score_cv_for_criterion(
     value = _score_with_groq(cv_text, cv_hash, [criterion], model)[0]
 
     score_cache.set(
-        score_key(SCORE_PROMPT_VERSION, model, cv_hash, criterion), value
+        score_key(scope, SCORE_PROMPT_VERSION, model, cv_hash, criterion), value
     )
 
     return value

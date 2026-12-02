@@ -62,19 +62,25 @@ class FileStore:
             self._files.move_to_end(key)
             return item[:3]
 
-    def keep_only(self, keys):
+    def keep_only(self, keys, prefix=None):
+        """Delete every file not in `keys` (only among files whose key starts with `prefix`, if given)."""
         keys = set(keys)
         with self._lock:
-            for k in [k for k in self._files if k not in keys]:
+            for k in [k for k in self._files
+                      if k not in keys and (prefix is None or k.startswith(prefix))]:
                 del self._files[k]
 
     def discard(self, key):
         with self._lock:
             self._files.pop(key, None)
 
-    def clear(self):
+    def clear(self, prefix=None):
         with self._lock:
-            self._files.clear()
+            if prefix is None:
+                self._files.clear()
+            else:
+                for k in [k for k in self._files if k.startswith(prefix)]:
+                    del self._files[k]
 
     def __len__(self):
         return len(self._files)

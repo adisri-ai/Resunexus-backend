@@ -24,7 +24,6 @@ import time
 from collections import OrderedDict
 
 from  processing.fingerprint import fingerprint, normalize_text
-from  session_service.current_session import current_session
 
 ENABLED = os.getenv("CACHE_ENABLED", "1") != "0"
 
@@ -83,24 +82,19 @@ jd_cache = TTLCache(
 )
 
 
-def cache_scope() -> str:
-    """Entries are private to the logged-in user."""
-    return current_session.user_id or current_session.email or "anonymous"
-
-
 def normalize_criterion(criterion: str) -> str:
     return normalize_text(criterion).casefold()
 
 
-def score_key(prompt_version, model, cv_fingerprint, criterion):
+def score_key(scope, prompt_version, model, cv_fingerprint, criterion):
     return (
-        "score", cache_scope(), prompt_version, model,
+        "score", scope, prompt_version, model,
         cv_fingerprint, normalize_criterion(criterion),
     )
 
 
-def jd_key(prompt_version, model, jd_text):
+def jd_key(scope, prompt_version, model, jd_text):
     jd_hash = hashlib.sha256(
         normalize_text(jd_text).casefold().encode("utf-8")
     ).hexdigest()
-    return ("jd", cache_scope(), prompt_version, model, jd_hash)
+    return ("jd", scope, prompt_version, model, jd_hash)

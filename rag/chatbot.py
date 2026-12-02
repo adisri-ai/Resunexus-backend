@@ -23,10 +23,10 @@ import json
 import os
 import re
 
-from  llm_service.cache import TTLCache, cache_scope
-from  processing.fingerprint import jd_doc_id, normalize_text
+from  llm_service.cache import TTLCache
+from  processing.fingerprint import jd_doc_id, normalize_text, scoped_id
 from  rag.embedder import tokenize
-from  rag.service import ensure_indexed, store
+from  rag.service import ensure_indexed, store, user_prefix
 
 CONTEXT_CHARS = int(os.getenv("CHAT_CONTEXT_CHARS", "9000"))     # ~2.5k tokens of context
 HISTORY_CHARS = int(os.getenv("CHAT_HISTORY_CHARS", "2400"))
@@ -160,6 +160,11 @@ def build_prompt(question, history, weights, session):
     jd_id = _jd_id(session)
     ensure_indexed(session, jd_id)
 
+    uid = session.user_id
+    prefix = user_prefix(uid)                 # only THIS user's documents are ever searched
+    sid = lambda doc_id: scoped_id(uid, doc_id)
+    plain = lambda doc_id: doc_id[len(prefix):] if doc_id.startswith(prefix) else doc_id
+
     named = mentioned_candidates(question, session.results)
     board = build_leaderboard(session, weights, extra_ids=[r.cv_id for r in named])
 
@@ -172,18 +177,18 @@ def build_prompt(question, history, weights, session):
 
     hits = []
     if named:
-        hits += store.search(query, doc_ids={r.cv_id for r in named}, kinds={"cv"}, k=8, max_per_doc=4)
+        hits += store.search(query, doc_ids={sid(r.cv_id) for r in named}, kinds={"cv"}, k=8, max_per_doc=4, prefix=prefix)
     else:
-        hits += store.search(query, kinds={"cv"}, k=8, max_per_doc=2)
+        hits += store.search(query, kinds={"cv"}, k=8, max_per_doc=2, prefix=prefix)
     if not any(h.kind == "cv" for h in hits):
         # nothing matched (e.g. "who is the best candidate overall?"): give the model the
         # opening excerpt of the top-ranked candidates so it can still ground its answer
         w = weights if weights and len(weights) == len(session.skills) else None
         top = sorted(session.results, key=lambda r: weighted_total(r.scores, w), reverse=True)[:3]
         for r in top:
-            hits += store.head(r.cv_id, 1)
+            hits += store.head(sid(r.cv_id), 1)
     if jd_id:
-        hits += store.search(query, doc_ids={jd_id}, kinds={"jd"}, k=2, max_per_doc=2)
+        hits += store.search(query, doc_ids={sid(jd_id)}, kinds={"jd"}, k=2, max_per_doc=2, prefix=prefix)
 
     budget = CONTEXT_CHARS - len(board)
     evidence, sources, seen = [], [], set()
@@ -197,7 +202,7 @@ def build_prompt(question, history, weights, session):
         evidence.append(piece)
         if h.doc_id not in seen:
             seen.add(h.doc_id)
-            sources.append({"id": h.doc_id, "name": label if h.kind == "cv" else (session.jd_name or "JD"),
+            sources.append({"id": plain(h.doc_id), "name": label if h.kind == "cv" else (session.jd_name or "JD"),
                             "kind": h.kind})
 
     history_text = _history_text(history)
@@ -221,7 +226,7 @@ def answer(question, history, weights, session, chat_fn):
     system, user, sources, jd_id, history_text = build_prompt(question, history, weights, session)
 
     key = (
-        "chat", cache_scope(), _data_version(session, weights, jd_id),
+        "chat", session.user_id, _data_version(session, weights, jd_id),
         question.casefold(), hashlib.sha256(history_text.encode()).hexdigest()[:16],
     )
 

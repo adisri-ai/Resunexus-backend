@@ -16,3 +16,6 @@ JWT_EXPIRE_MINUTES = int(
         60
     )
 )
+
+RESUMES_COLLECTION = os.getenv("RESUMES_COLLECTION", "resumes")
+JOBS_COLLECTION = os.getenv("JOBS_COLLECTION", "jobs")

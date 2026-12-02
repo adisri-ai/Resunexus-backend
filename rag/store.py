@@ -146,13 +146,14 @@ class VectorStore:
             self._purge()
             return True
 
-    def retain(self, keep_ids):
-        """Remove every document whose id is not in `keep_ids`. Returns removed ids."""
+    def retain(self, keep_ids, prefix=None):
+        """Remove every document whose id is not in `keep_ids` (only among ids starting with `prefix`, if given)."""
 
         keep = set(keep_ids)
 
         with self._lock:
-            gone = [k for k in self._docs if k not in keep]
+            gone = [k for k in self._docs
+                    if k not in keep and (prefix is None or str(k).startswith(prefix))]
             for k in gone:
                 del self._docs[k]
             self._purge()
@@ -180,7 +181,7 @@ class VectorStore:
         return len(self._docs)
 
     # ---------------------------------------------------------------- search
-    def search(self, query, doc_ids=None, kinds=None, k=8, max_per_doc=3):
+    def search(self, query, doc_ids=None, kinds=None, k=8, max_per_doc=3, prefix=None):
         """Best chunks for `query` (hybrid BM25 + vector, fused with RRF)."""
 
         with self._lock:
@@ -188,6 +189,8 @@ class VectorStore:
             items = []   # (doc_id, doc, idx)
             for did, doc in self._docs.items():
                 if doc_ids is not None and did not in doc_ids:
+                    continue
+                if prefix is not None and not str(did).startswith(prefix):
                     continue
                 if kinds is not None and doc.kind not in kinds:
                     continue

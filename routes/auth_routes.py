@@ -19,11 +19,17 @@ from  database_service.authentication.auth import (
     create_access_token
 )
 
-from  database_service.session_sync import (
-    load_session
-)
+from fastapi import Depends
+from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 
-from  session_service.current_session import current_session
+from  database_service.authentication.auth import verify_token
+from  database_service.session_sync import persist_session
+from  session_service.session_manager import sessions
+from  processing.file_store import file_store
+from  rag.service import clear_user, user_prefix
+import queue_service.jobs as queue_jobs
+
+optional_bearer = HTTPBearer(auto_error=False)
 
 router = APIRouter(
     prefix="/auth",
@@ -61,11 +67,13 @@ async def register(
 
             "jd_name": "",
 
+            "jd_text": "",
+
             "skills": [],
 
-            "results": [],
+            "batch_id": "",
 
-            "processed_files": []
+            "skipped": 0
 
         }
 
@@ -106,16 +114,13 @@ async def login(
             detail="Invalid credentials."
         )
 
-    current_session.email = user["email"]
-
-    await load_session(
-        user["email"]
-    )
-
     token = create_access_token(
         str(user["_id"]),
         user["email"]
     )
+
+    # warm this user's own session (loaded from THEIR data in MongoDB)
+    await sessions.get(str(user["_id"]), user["email"])
 
     return {
 
@@ -133,28 +138,33 @@ async def login(
 
 
 @router.post("/logout")
-async def logout():
+async def logout(
+    credentials: HTTPAuthorizationCredentials = Depends(optional_bearer)
+):
+    """Saves and frees THIS user's in-memory data (other users are not touched)."""
 
-    current_session.email = ""
+    payload = verify_token(credentials.credentials) if credentials else None
 
-    current_session.jd_name = ""
+    if payload:
 
-    current_session.jd_text = ""
+        uid = payload["sub"]
+        session = sessions.peek(uid)
 
-    from processing.file_store import file_store
-    from rag.service import store as vector_store
-    file_store.clear()
-    vector_store.clear()
+        if session is not None:
 
-    current_session.skills.clear()
+            try:
+                await persist_session(session)
+            except Exception:
+                pass
 
-    current_session.results.clear()
+            # original files contain contact details -> freed now
+            file_store.clear(prefix=user_prefix(uid))
+            clear_user(uid)
 
-    current_session.processed_files.clear()
+            busy = session.status.processing or await queue_jobs.job_queue.has_active(uid)
 
-    current_session.status.processed = 0
-
-    current_session.status.total = 0
+            if not busy:
+                sessions.drop(uid)
 
     return {
 

@@ -1,5 +1,6 @@
 from typing import List, Set
-from pydantic import BaseModel, Field, model_validator
+import asyncio
+from pydantic import BaseModel, Field, PrivateAttr, model_validator
 from  processing.fingerprint import short_id
 
 
@@ -63,10 +64,11 @@ class CriterionRequest(BaseModel):
 class ProcessingStatus(BaseModel):
     processed: int = 0      # resumes graded so far (successfully)
     total: int = 0          # resumes in the current upload batch
-    failed: int = 0         # resumes that could not be read / graded
+    failed: int = 0         # resumes that could not be read / graded (or gave up after retries)
     skipped: int = 0        # duplicates (same content already on the leaderboard)
     processing: bool = False
     error: str = ""         # batch-level problem (e.g. daily Groq limit)
+    paused: bool = False    # the queue is waiting (e.g. Groq daily limit); resumes automatically
 
 
 class CurrentSession(BaseModel):
@@ -88,9 +90,19 @@ class CurrentSession(BaseModel):
 
     processed_files : Set[str] = Field(default_factory=set)
 
-    # Bumped on reset / new JD so a still-running background batch can tell
-    # that it is stale and must stop writing results.
-    generation: int = 0
+    # Identifies the current batch of grading jobs. A new JD / reset starts a
+    # new batch; queued jobs of an older batch are discarded.
+    batch_id: str = ""
+
+    # False while uploaded files are still being read and turned into jobs
+    ingest_done: bool = True
+
+    # resumes whose data changed and still has to be saved to the database
+    dirty_ids: Set[str] = Field(default_factory=set)
+
+    last_active: float = 0.0
+
+    _persist_lock: asyncio.Lock = PrivateAttr(default_factory=asyncio.Lock)
     status: ProcessingStatus = Field(
         default_factory=ProcessingStatus
     )

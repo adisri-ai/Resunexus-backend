@@ -35,7 +35,6 @@ g = types.ModuleType("langchain_groq"); g.ChatGroq = ChatGroq; sys.modules["lang
 import llm_service.llm as L
 import llm_service.rate_limiter as R
 import llm_service.cache as C
-from session_service.current_session import current_session as cs
 
 clock = [1000.0]
 def now(): return clock[0]
@@ -51,7 +50,6 @@ def fresh():
     C.score_cache.clear(); C.jd_cache.clear(); L._prefix_seen.clear()
     script.clear(); sent.clear(); estimates.clear()
     lim.tokens._tokens = lim.tokens.capacity; lim.requests._tokens = lim.requests.capacity
-    cs.user_id, cs.email = "u1", "u1@x.com"
 
 CV = "Jane Doe\nXXX | XXX\nPython developer at Acme, 2019 - 2023\n" * 40
 def scores(*v): return Reply('{"scores": %s}' % list(v))
@@ -123,13 +121,11 @@ print("OK  removed criterion re-added -> cached score, no Groq call")
 # 7. cache is private per user, and changing the prompt version invalidates it
 fresh()
 script[:] = [scores(5), scores(6)]
-L.score_cv_for_criterion(CV, "A")
-cs.user_id = "someone-else"
-assert L.lookup_cached_score(CV, "A") is None
-cs.user_id = "u1"
-assert L.lookup_cached_score(CV, "A") == 5
+L.score_cv_for_criterion(CV, "A", scope="u1")
+assert L.lookup_cached_score(CV, "A", scope="someone-else") is None
+assert L.lookup_cached_score(CV, "A", scope="u1") == 5
 old = L.SCORE_PROMPT_VERSION; L.SCORE_PROMPT_VERSION = "score-v3"
-assert L.lookup_cached_score(CV, "A") is None
+assert L.lookup_cached_score(CV, "A", scope="u1") is None
 L.SCORE_PROMPT_VERSION = old
 print("OK  per-user scope; prompt version bump invalidates")
 
@@ -155,14 +151,14 @@ assert estimates[0] > 1200 and estimates[1] < estimates[0] / 2, estimates
 print(f"OK  rate-limit reservation: first call {estimates[0]} tokens, repeat CV {estimates[1]} tokens")
 
 # 11. JD cache: same JD -> same criteria with no Groq call (whitespace/case-insensitive, per user)
-class JDRes: skills = ["s%d" % i for i in range(10)]
+JD_SKILLS = ["s%d" % i for i in range(10)]
 fresh()
-script[:] = [JDRes()]
-a = asyncio.run(L.extract_skills_from_jd("We need a Python Dev.\n\nApply now"))
-b = asyncio.run(L.extract_skills_from_jd("we need a  python dev. apply NOW"))
-assert a == b == JDRes.skills and len(sent) == 1
-b.append("mutated"); assert L.lookup_jd_skills("We need a Python Dev. Apply now") == JDRes.skills   # cache not aliased
-cs.user_id = "someone-else"; assert L.lookup_jd_skills("We need a Python Dev. Apply now") is None
+script[:] = [Reply('{"skills": %s}' % __import__("json").dumps(JD_SKILLS))]
+a = asyncio.run(L.extract_skills_from_jd("We need a Python Dev.\n\nApply now", "u1"))
+b = asyncio.run(L.extract_skills_from_jd("we need a  python dev. apply NOW", "u1"))
+assert a == b == JD_SKILLS and len(sent) == 1
+b.append("mutated"); assert L.lookup_jd_skills("We need a Python Dev. Apply now", "u1") == JD_SKILLS   # cache not aliased
+assert L.lookup_jd_skills("We need a Python Dev. Apply now", "someone-else") is None
 print("OK  same JD -> same criteria from cache (1 Groq call total)")
 
 # 12. TTL + LRU
@@ -173,3 +169,15 @@ assert c.get("a") is None and c.get("b") == 2          # LRU evicted "a"
 t[0] = 11
 assert c.get("b") is None and c.get("c") is None       # expired
 print("OK  TTL expiry and size bound")
+
+# 13. JD criteria come from JSON mode (no tool calling) and are cleaned up / validated
+fresh()
+import json as _j
+script[:] = [Reply(_j.dumps({"skills": [" Python ", "python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1", "Extra2"]}))]
+got = asyncio.run(L.extract_skills_from_jd("some jd", "u1"))
+assert got == ["Python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1"]   # trimmed, de-duplicated, capped at 10
+assert "tool" in sent[0][0].lower() and sent[0][0].count("JSON") >= 1                                       # told not to call tools
+fresh()
+script[:] = [Reply("Sure, here you go"), Reply('{"skills": ["a", "b"]}'), Reply(_j.dumps({"skills": JD_SKILLS}))]
+assert asyncio.run(L.extract_skills_from_jd("another jd", "u1")) == JD_SKILLS and not script                # bad replies retried
+print("OK  JD extraction: JSON mode, cleaned and validated, bad replies retried")
