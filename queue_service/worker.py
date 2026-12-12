@@ -19,7 +19,7 @@ import time
 import uuid
 
 import queue_service.jobs as qj
-from  llm_service import llm as llm_module
+from  grading import pipeline
 from  llm_service.rate_limiter import DailyQuotaExceeded
 from  models.app_models import ResumeResult
 from  processing.file_store import file_store
@@ -138,8 +138,8 @@ class QueueWorker:
             return
 
         try:
-            scores, total = await asyncio.to_thread(
-                llm_module.score_cv_against_skills, job["text"], job["skills"], uid
+            graded = await asyncio.to_thread(
+                pipeline.grade_resume, job["text"], job["skills"], uid
             )
 
         except DailyQuotaExceeded as exc:
@@ -160,11 +160,11 @@ class QueueWorker:
                     await self.after_job(session)
             return
 
-        await self._apply_result(session, job, scores, total)
+        await self._apply_result(session, job, graded)
         await queue.complete(job)
         await self.after_job(session)
 
-    async def _apply_result(self, session, job, scores, total):
+    async def _apply_result(self, session, job, graded):
 
         if session.batch_id != job["batch_id"]:
             return
@@ -176,9 +176,10 @@ class QueueWorker:
         result = ResumeResult(
             cv_id=job["cv_id"],
             cv_name=_unique_display_name(session, job["name"]),
-            scores=scores,
-            total_score=total,
+            scores=graded.scores,
+            total_score=graded.total,
             cv_text=job["text"],
+            edu_note=graded.edu_note,
         )
 
         session.results.append(result)               # visible to the live leaderboard at once

@@ -25,6 +25,7 @@ def _row(r) -> dict:
         "scores": list(r.scores),
         "total_score": r.total_score,
         "cv_text": r.cv_text,
+        "edu_note": r.edu_note,
     }
 
 
@@ -71,7 +72,8 @@ async def load_session(session):
     if docs:
         session.results = [
             ResumeResult(cv_id=d["cv_id"], cv_name=d["cv_name"], scores=d["scores"],
-                         total_score=d["total_score"], cv_text=d.get("cv_text", ""))
+                         total_score=d["total_score"], cv_text=d.get("cv_text", ""),
+                         edu_note=d.get("edu_note", ""))
             for d in docs
         ]
 

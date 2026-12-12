@@ -34,8 +34,6 @@ from  processing.pdf_utils import extract_text_from_document
 from  llm_service.llm import (
     extract_skills_from_jd,
     lookup_jd_skills,
-    lookup_cached_score,
-    score_cv_for_criterion,
 )
 from  llm_service.rate_limiter import DailyQuotaExceeded
 from  models.app_models import CriterionRequest, ProcessingStatus, ChatRequest
@@ -48,6 +46,7 @@ from  processing.fingerprint import jd_doc_id, scoped_id
 from  rag.service import index_document_async, user_prefix
 from  rag.chatbot import answer as chat_answer
 from  llm_service.llm import chat_complete
+from  grading import pipeline, institutes
 
 from  routes.auth_routes import router as auth_router
 from  database_service.authentication.auth_dependency import get_current_user, get_user_session
@@ -82,6 +81,7 @@ async def lifespan(app: FastAPI):
 
     queue_jobs.init_queue()          # durable job queue (MongoDB)
     await worker.start()             # grades queued resumes in the background
+    asyncio.create_task(asyncio.to_thread(institutes.warmup))   # load MiniLM without delaying startup
 
     yield
 
@@ -287,6 +287,7 @@ async def queue_status(user = Depends(get_current_user),
         "running": counts.get("running", 0),
         "done": counts.get("done", 0),
         "failed": counts.get("dead", 0),
+        "grading": pipeline.snapshot(),      # how many resumes were graded locally / how many tokens were saved
         "paused": worker.is_paused(),
         "pause_reason": worker.pause_reason if worker.is_paused() else "",
     }
@@ -479,7 +480,7 @@ async def add_or_change_criterion(
 
     # 1) reuse scores we already have for (this resume's CONTENT, this criterion)
     new_scores = [
-        lookup_cached_score(r.cv_text, criterion, scope=session.user_id) for r in results_snapshot
+        pipeline.lookup_criterion(r.cv_text, criterion, session.user_id) for r in results_snapshot
     ]
 
     to_score = [i for i, s in enumerate(new_scores) if s is None]
@@ -496,7 +497,7 @@ async def add_or_change_criterion(
 
                 try:
                     return await asyncio.to_thread(
-                        score_cv_for_criterion,
+                        pipeline.score_criterion,
                         result.cv_text,
                         criterion,
                         session.user_id
@@ -549,6 +550,9 @@ async def add_or_change_criterion(
 
         result.total_score = compute_total(result.scores)
 
+    for r in session.results:        # the education note follows the criteria (it is empty if that criterion is gone)
+        r.edu_note = pipeline.education_note(r.cv_text, session.skills)
+
     session.dirty_ids.update(r.cv_id for r in session.results)
     background_tasks.add_task(persist_session, session)
 
@@ -596,6 +600,9 @@ def remove_criterion(
             result.scores.pop(index)
 
         result.total_score = compute_total(result.scores)
+
+    for r in session.results:        # the education note follows the criteria (it is empty if that criterion is gone)
+        r.edu_note = pipeline.education_note(r.cv_text, session.skills)
 
     session.dirty_ids.update(r.cv_id for r in session.results)
     background_tasks.add_task(persist_session, session)

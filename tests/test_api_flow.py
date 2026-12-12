@@ -155,7 +155,7 @@ async def main():
         assert (await cb.get(f"/resume/{alice['cv_id']}/file")).status_code == 404       # B can't fetch A's file
         assert (await cb.get(f"/resume/{alice['cv_id']}/text")).status_code == 404
         t = (await ca.get(f"/resume/{alice['cv_id']}/text")).json()["text"]
-        assert "XXX" in t and "@" not in t and "98765" not in t
+        assert "@" not in t and "98765" not in t and "XXX" not in t        # contact lines masked, then removed by the cleanup
         print("OK  previews are private per user; text is anonymised")
 
         # ===== chat only ever sees the caller's own resumes

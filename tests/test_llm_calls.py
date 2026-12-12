@@ -151,7 +151,7 @@ assert estimates[0] > 1200 and estimates[1] < estimates[0] / 2, estimates
 print(f"OK  rate-limit reservation: first call {estimates[0]} tokens, repeat CV {estimates[1]} tokens")
 
 # 11. JD cache: same JD -> same criteria with no Groq call (whitespace/case-insensitive, per user)
-JD_SKILLS = ["s%d" % i for i in range(10)]
+JD_SKILLS = ["s%d" % i for i in range(9)] + ["Bachelors/Masters degree from premier institute"]
 fresh()
 script[:] = [Reply('{"skills": %s}' % __import__("json").dumps(JD_SKILLS))]
 a = asyncio.run(L.extract_skills_from_jd("We need a Python Dev.\n\nApply now", "u1"))
@@ -175,7 +175,7 @@ fresh()
 import json as _j
 script[:] = [Reply(_j.dumps({"skills": [" Python ", "python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1", "Extra2"]}))]
 got = asyncio.run(L.extract_skills_from_jd("some jd", "u1"))
-assert got == ["Python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Extra1"]   # trimmed, de-duplicated, capped at 10
+assert got == ["Python", "SQL", "Docker", "AWS", "Git", "Testing", "APIs", "Degree", "Employer", "Bachelors/Masters degree from premier institute"]   # trimmed, de-duplicated, capped at 10, education criterion guaranteed
 assert "tool" in sent[0][0].lower() and sent[0][0].count("JSON") >= 1                                       # told not to call tools
 fresh()
 script[:] = [Reply("Sure, here you go"), Reply('{"skills": ["a", "b"]}'), Reply(_j.dumps({"skills": JD_SKILLS}))]

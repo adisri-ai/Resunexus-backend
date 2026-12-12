@@ -33,6 +33,8 @@ class ResumeResult(BaseModel):
     # Anonymised resume text, kept server-side so a single criterion can be
     # re-scored later without re-uploading. Never sent to the frontend.
     cv_text: str = ""
+    # How the education criterion was scored when it was done locally (empty when the LLM judged it)
+    edu_note: str = ""
     # Identity of the resume = fingerprint of its content (NOT its file name,
     # which may be shared by different resumes). Filled in automatically.
     cv_id: str = ""

@@ -55,6 +55,7 @@ class SessionRepository:
                             "scores": r["scores"],
                             "total_score": r["total_score"],
                             "cv_text": r["cv_text"],
+                            "edu_note": r.get("edu_note", ""),
                         },
                         "$setOnInsert": {"created_at": base + (i + k) * 1e-6},
                     },

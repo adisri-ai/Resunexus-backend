@@ -13,7 +13,9 @@ import logging
 
 import queue_service.jobs as qj
 from  processing.file_store import file_store
+from  processing.cleanup import clean_resume_text
 from  processing.fingerprint import scoped_id, short_id
+from  grading import pipeline
 from  processing.pdf_utils import extract_text_from_document
 from  processing.privacy import redact_pii
 
@@ -21,7 +23,9 @@ GROUP_SIZE = 25
 
 
 def _prepare(name: str, data: bytes) -> str:
-    text = redact_pii(extract_text_from_document(name, data))
+    raw = redact_pii(extract_text_from_document(name, data))
+    text = clean_resume_text(raw)
+    pipeline.record_cleanup(len(raw), len(text))
     if not text.strip():
         raise ValueError("No readable text found in this file.")
     return text

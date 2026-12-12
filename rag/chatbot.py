@@ -134,7 +134,8 @@ def build_leaderboard(session, weights, extra_ids=()):
     for r in shown:
         rank = ranked.index(r) + 1
         cells = ", ".join(f"C{i + 1}={s:g}" for i, s in enumerate(r.scores))
-        rows.append(f"#{rank} {r.cv_name} | total {weighted_total(r.scores, w):.2f} | {cells}")
+        edu = f" | education: {r.edu_note}" if getattr(r, "edu_note", "") else ""
+        rows.append(f"#{rank} {r.cv_name} | total {weighted_total(r.scores, w):.2f} | {cells}{edu}")
 
     omitted = len(ranked) - len(shown)
     note = f"\n({omitted} more candidates not listed)" if omitted > 0 else ""

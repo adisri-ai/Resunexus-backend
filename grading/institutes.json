@@ -1,0 +1,903 @@
+{
+ "_comment": "Starter tier list used by local education grading. Tier 1 = elite, 2 = strong, 3 = well-known. Edit freely: add institutes/aliases, change tiers. Unlisted institutes are never guessed - those resumes fall back to the LLM.",
+ "families": [
+  {
+   "name": "IIT",
+   "tier": 1,
+   "pattern": "\\biit\\b|indian institutes? of technology"
+  },
+  {
+   "name": "IIM",
+   "tier": 1,
+   "pattern": "\\biim\\b|indian institutes? of management"
+  },
+  {
+   "name": "IISER",
+   "tier": 1,
+   "pattern": "\\biiser\\b|indian institutes? of science education and research"
+  },
+  {
+   "name": "NIT",
+   "tier": 2,
+   "pattern": "\\bnit\\b|national institutes? of technology"
+  },
+  {
+   "name": "IIIT",
+   "tier": 2,
+   "pattern": "\\biiit\\b|indian institutes? of information technology"
+  }
+ ],
+ "institutes": [
+  {
+   "name": "Indian Institute of Science",
+   "tier": 1,
+   "aliases": [
+    "IISc",
+    "IISc Bangalore",
+    "Indian Institute of Science Bangalore"
+   ]
+  },
+  {
+   "name": "Indian Statistical Institute",
+   "tier": 1,
+   "aliases": [
+    "ISI Kolkata",
+    "ISI Delhi"
+   ]
+  },
+  {
+   "name": "IIIT Hyderabad",
+   "tier": 1,
+   "aliases": [
+    "International Institute of Information Technology Hyderabad",
+    "IIIT-H"
+   ]
+  },
+  {
+   "name": "Indian Institute of Technology (BHU) Varanasi",
+   "tier": 1,
+   "aliases": [
+    "IIT BHU",
+    "IIT (BHU)",
+    "IIT Varanasi"
+   ]
+  },
+  {
+   "name": "Indian School of Business",
+   "tier": 1,
+   "aliases": [
+    "ISB Hyderabad",
+    "ISB Mohali"
+   ]
+  },
+  {
+   "name": "XLRI Jamshedpur",
+   "tier": 1,
+   "aliases": [
+    "Xavier Labour Relations Institute",
+    "XLRI"
+   ]
+  },
+  {
+   "name": "Faculty of Management Studies Delhi",
+   "tier": 1,
+   "aliases": [
+    "FMS Delhi"
+   ]
+  },
+  {
+   "name": "BITS Pilani",
+   "tier": 2,
+   "aliases": [
+    "Birla Institute of Technology and Science Pilani",
+    "BITS",
+    "BITS-Pilani",
+    "BITS Pilani Goa",
+    "BITS Pilani Hyderabad",
+    "BITS Goa",
+    "BITS Hyderabad"
+   ]
+  },
+  {
+   "name": "IIIT Delhi",
+   "tier": 2,
+   "aliases": [
+    "Indraprastha Institute of Information Technology Delhi",
+    "IIIT-D"
+   ]
+  },
+  {
+   "name": "Delhi Technological University",
+   "tier": 2,
+   "aliases": [
+    "DTU",
+    "Delhi College of Engineering",
+    "DCE Delhi"
+   ]
+  },
+  {
+   "name": "Netaji Subhas University of Technology",
+   "tier": 2,
+   "aliases": [
+    "NSUT",
+    "NSIT",
+    "Netaji Subhas Institute of Technology"
+   ]
+  },
+  {
+   "name": "Jadavpur University",
+   "tier": 2,
+   "aliases": [
+    "JU Kolkata"
+   ]
+  },
+  {
+   "name": "Indian Institute of Engineering Science and Technology Shibpur",
+   "tier": 2,
+   "aliases": [
+    "IIEST Shibpur",
+    "IIEST",
+    "Bengal Engineering and Science University",
+    "BESU Shibpur"
+   ]
+  },
+  {
+   "name": "College of Engineering Guindy",
+   "tier": 2,
+   "aliases": [
+    "CEG Guindy",
+    "Anna University CEG",
+    "CEG Chennai"
+   ]
+  },
+  {
+   "name": "Anna University",
+   "tier": 2,
+   "aliases": [
+    "Anna University Chennai"
+   ]
+  },
+  {
+   "name": "College of Engineering Pune",
+   "tier": 2,
+   "aliases": [
+    "COEP",
+    "COEP Technological University",
+    "COEP Tech"
+   ]
+  },
+  {
+   "name": "Veermata Jijabai Technological Institute",
+   "tier": 2,
+   "aliases": [
+    "VJTI",
+    "VJTI Mumbai"
+   ]
+  },
+  {
+   "name": "Institute of Chemical Technology",
+   "tier": 2,
+   "aliases": [
+    "ICT Mumbai",
+    "UDCT"
+   ]
+  },
+  {
+   "name": "Punjab Engineering College",
+   "tier": 2,
+   "aliases": [
+    "PEC Chandigarh",
+    "PEC"
+   ]
+  },
+  {
+   "name": "Banaras Hindu University",
+   "tier": 2,
+   "aliases": [
+    "BHU"
+   ]
+  },
+  {
+   "name": "University of Delhi",
+   "tier": 2,
+   "aliases": [
+    "Delhi University",
+    "DU"
+   ]
+  },
+  {
+   "name": "Jawaharlal Nehru University",
+   "tier": 2,
+   "aliases": [
+    "JNU"
+   ]
+  },
+  {
+   "name": "Jamia Millia Islamia",
+   "tier": 2,
+   "aliases": [
+    "JMI"
+   ]
+  },
+  {
+   "name": "Aligarh Muslim University",
+   "tier": 2,
+   "aliases": [
+    "AMU"
+   ]
+  },
+  {
+   "name": "University of Hyderabad",
+   "tier": 2,
+   "aliases": [
+    "UoH"
+   ]
+  },
+  {
+   "name": "St. Stephen's College",
+   "tier": 2,
+   "aliases": [
+    "St Stephens College Delhi"
+   ]
+  },
+  {
+   "name": "Shri Ram College of Commerce",
+   "tier": 2,
+   "aliases": [
+    "SRCC"
+   ]
+  },
+  {
+   "name": "Lady Shri Ram College",
+   "tier": 2,
+   "aliases": [
+    "LSR"
+   ]
+  },
+  {
+   "name": "Hindu College Delhi",
+   "tier": 2,
+   "aliases": []
+  },
+  {
+   "name": "Ashoka University",
+   "tier": 2,
+   "aliases": []
+  },
+  {
+   "name": "Shiv Nadar University",
+   "tier": 2,
+   "aliases": [
+    "SNU"
+   ]
+  },
+  {
+   "name": "Management Development Institute Gurgaon",
+   "tier": 2,
+   "aliases": [
+    "MDI Gurgaon"
+   ]
+  },
+  {
+   "name": "SP Jain Institute of Management and Research",
+   "tier": 2,
+   "aliases": [
+    "SPJIMR"
+   ]
+  },
+  {
+   "name": "Indian Institute of Foreign Trade",
+   "tier": 2,
+   "aliases": [
+    "IIFT"
+   ]
+  },
+  {
+   "name": "Symbiosis Institute of Technology",
+   "tier": 2,
+   "aliases": [
+    "SIT Pune"
+   ]
+  },
+  {
+   "name": "Manipal Institute of Technology",
+   "tier": 2,
+   "aliases": [
+    "MIT Manipal"
+   ]
+  },
+  {
+   "name": "Thapar Institute of Engineering and Technology",
+   "tier": 2,
+   "aliases": [
+    "Thapar University",
+    "TIET Patiala",
+    "Thapar"
+   ]
+  },
+  {
+   "name": "PES University",
+   "tier": 2,
+   "aliases": [
+    "PESU",
+    "PES Institute of Technology"
+   ]
+  },
+  {
+   "name": "RV College of Engineering",
+   "tier": 2,
+   "aliases": [
+    "RVCE",
+    "R V College of Engineering"
+   ]
+  },
+  {
+   "name": "BMS College of Engineering",
+   "tier": 2,
+   "aliases": [
+    "BMSCE"
+   ]
+  },
+  {
+   "name": "Ramaiah Institute of Technology",
+   "tier": 2,
+   "aliases": [
+    "MSRIT",
+    "M S Ramaiah Institute of Technology"
+   ]
+  },
+  {
+   "name": "Vellore Institute of Technology",
+   "tier": 2,
+   "aliases": [
+    "VIT Vellore",
+    "VIT University",
+    "VIT"
+   ]
+  },
+  {
+   "name": "SRM Institute of Science and Technology",
+   "tier": 3,
+   "aliases": [
+    "SRM University",
+    "SRMIST",
+    "SRM"
+   ]
+  },
+  {
+   "name": "Manipal Academy of Higher Education",
+   "tier": 3,
+   "aliases": [
+    "MAHE"
+   ]
+  },
+  {
+   "name": "Amity University",
+   "tier": 3,
+   "aliases": [
+    "Amity"
+   ]
+  },
+  {
+   "name": "Amrita Vishwa Vidyapeetham",
+   "tier": 3,
+   "aliases": [
+    "Amrita University"
+   ]
+  },
+  {
+   "name": "SASTRA University",
+   "tier": 3,
+   "aliases": [
+    "SASTRA Deemed University"
+   ]
+  },
+  {
+   "name": "KIIT University",
+   "tier": 3,
+   "aliases": [
+    "KIIT",
+    "Kalinga Institute of Industrial Technology"
+   ]
+  },
+  {
+   "name": "Lovely Professional University",
+   "tier": 3,
+   "aliases": [
+    "LPU"
+   ]
+  },
+  {
+   "name": "Christ University",
+   "tier": 3,
+   "aliases": [
+    "CHRIST (Deemed to be University)"
+   ]
+  },
+  {
+   "name": "Symbiosis International University",
+   "tier": 3,
+   "aliases": [
+    "Symbiosis"
+   ]
+  },
+  {
+   "name": "NMIMS",
+   "tier": 3,
+   "aliases": [
+    "Narsee Monjee Institute of Management Studies"
+   ]
+  },
+  {
+   "name": "Chandigarh University",
+   "tier": 3,
+   "aliases": []
+  },
+  {
+   "name": "Chitkara University",
+   "tier": 3,
+   "aliases": []
+  },
+  {
+   "name": "Bennett University",
+   "tier": 3,
+   "aliases": []
+  },
+  {
+   "name": "Mumbai University",
+   "tier": 3,
+   "aliases": [
+    "University of Mumbai",
+    "Pune University",
+    "Savitribai Phule Pune University",
+    "SPPU"
+   ]
+  },
+  {
+   "name": "Osmania University",
+   "tier": 3,
+   "aliases": []
+  },
+  {
+   "name": "Visvesvaraya Technological University",
+   "tier": 3,
+   "aliases": [
+    "VTU"
+   ]
+  },
+  {
+   "name": "Jawaharlal Nehru Technological University",
+   "tier": 3,
+   "aliases": [
+    "JNTU",
+    "JNTUH",
+    "JNTUK"
+   ]
+  },
+  {
+   "name": "Gautam Buddha University",
+   "tier": 3,
+   "aliases": []
+  },
+  {
+   "name": "Dr. A.P.J. Abdul Kalam Technical University",
+   "tier": 3,
+   "aliases": [
+    "AKTU",
+    "UPTU"
+   ]
+  },
+  {
+   "name": "Massachusetts Institute of Technology",
+   "tier": 1,
+   "aliases": [
+    "MIT Cambridge",
+    "M.I.T."
+   ]
+  },
+  {
+   "name": "Stanford University",
+   "tier": 1,
+   "aliases": [
+    "Stanford"
+   ]
+  },
+  {
+   "name": "Harvard University",
+   "tier": 1,
+   "aliases": [
+    "Harvard"
+   ]
+  },
+  {
+   "name": "University of California Berkeley",
+   "tier": 1,
+   "aliases": [
+    "UC Berkeley",
+    "UCB",
+    "Berkeley"
+   ]
+  },
+  {
+   "name": "Carnegie Mellon University",
+   "tier": 1,
+   "aliases": [
+    "CMU"
+   ]
+  },
+  {
+   "name": "California Institute of Technology",
+   "tier": 1,
+   "aliases": [
+    "Caltech"
+   ]
+  },
+  {
+   "name": "Princeton University",
+   "tier": 1,
+   "aliases": [
+    "Princeton"
+   ]
+  },
+  {
+   "name": "Yale University",
+   "tier": 1,
+   "aliases": [
+    "Yale"
+   ]
+  },
+  {
+   "name": "Cornell University",
+   "tier": 1,
+   "aliases": [
+    "Cornell"
+   ]
+  },
+  {
+   "name": "Columbia University",
+   "tier": 1,
+   "aliases": [
+    "Columbia"
+   ]
+  },
+  {
+   "name": "University of Pennsylvania",
+   "tier": 1,
+   "aliases": [
+    "UPenn",
+    "Penn"
+   ]
+  },
+  {
+   "name": "University of Chicago",
+   "tier": 1,
+   "aliases": [
+    "UChicago"
+   ]
+  },
+  {
+   "name": "University of Oxford",
+   "tier": 1,
+   "aliases": [
+    "Oxford",
+    "Oxford University"
+   ]
+  },
+  {
+   "name": "University of Cambridge",
+   "tier": 1,
+   "aliases": [
+    "Cambridge",
+    "Cambridge University"
+   ]
+  },
+  {
+   "name": "Imperial College London",
+   "tier": 1,
+   "aliases": [
+    "Imperial College"
+   ]
+  },
+  {
+   "name": "ETH Zurich",
+   "tier": 1,
+   "aliases": [
+    "Swiss Federal Institute of Technology Zurich",
+    "ETH"
+   ]
+  },
+  {
+   "name": "EPFL",
+   "tier": 1,
+   "aliases": [
+    "Ecole Polytechnique Federale de Lausanne"
+   ]
+  },
+  {
+   "name": "National University of Singapore",
+   "tier": 1,
+   "aliases": [
+    "NUS"
+   ]
+  },
+  {
+   "name": "Tsinghua University",
+   "tier": 1,
+   "aliases": [
+    "Tsinghua"
+   ]
+  },
+  {
+   "name": "Peking University",
+   "tier": 1,
+   "aliases": [
+    "Peking"
+   ]
+  },
+  {
+   "name": "University of Illinois Urbana-Champaign",
+   "tier": 2,
+   "aliases": [
+    "UIUC",
+    "University of Illinois at Urbana Champaign"
+   ]
+  },
+  {
+   "name": "Georgia Institute of Technology",
+   "tier": 2,
+   "aliases": [
+    "Georgia Tech",
+    "GaTech"
+   ]
+  },
+  {
+   "name": "University of Texas at Austin",
+   "tier": 2,
+   "aliases": [
+    "UT Austin",
+    "UT-Austin"
+   ]
+  },
+  {
+   "name": "University of California Los Angeles",
+   "tier": 2,
+   "aliases": [
+    "UCLA"
+   ]
+  },
+  {
+   "name": "University of California San Diego",
+   "tier": 2,
+   "aliases": [
+    "UCSD"
+   ]
+  },
+  {
+   "name": "University of Michigan",
+   "tier": 2,
+   "aliases": [
+    "UMich",
+    "University of Michigan Ann Arbor"
+   ]
+  },
+  {
+   "name": "Purdue University",
+   "tier": 2,
+   "aliases": [
+    "Purdue"
+   ]
+  },
+  {
+   "name": "Texas A&M University",
+   "tier": 2,
+   "aliases": [
+    "Texas A and M",
+    "TAMU"
+   ]
+  },
+  {
+   "name": "Virginia Tech",
+   "tier": 2,
+   "aliases": [
+    "Virginia Polytechnic Institute and State University"
+   ]
+  },
+  {
+   "name": "University of Washington",
+   "tier": 2,
+   "aliases": [
+    "UW Seattle"
+   ]
+  },
+  {
+   "name": "University of Wisconsin Madison",
+   "tier": 2,
+   "aliases": [
+    "UW Madison"
+   ]
+  },
+  {
+   "name": "New York University",
+   "tier": 2,
+   "aliases": [
+    "NYU"
+   ]
+  },
+  {
+   "name": "Northwestern University",
+   "tier": 2,
+   "aliases": [
+    "Northwestern"
+   ]
+  },
+  {
+   "name": "Duke University",
+   "tier": 2,
+   "aliases": [
+    "Duke"
+   ]
+  },
+  {
+   "name": "Johns Hopkins University",
+   "tier": 2,
+   "aliases": [
+    "JHU"
+   ]
+  },
+  {
+   "name": "University College London",
+   "tier": 2,
+   "aliases": [
+    "UCL"
+   ]
+  },
+  {
+   "name": "London School of Economics",
+   "tier": 2,
+   "aliases": [
+    "LSE"
+   ]
+  },
+  {
+   "name": "University of Edinburgh",
+   "tier": 2,
+   "aliases": [
+    "Edinburgh"
+   ]
+  },
+  {
+   "name": "Technical University of Munich",
+   "tier": 2,
+   "aliases": [
+    "TUM",
+    "TU Munich"
+   ]
+  },
+  {
+   "name": "Nanyang Technological University",
+   "tier": 2,
+   "aliases": [
+    "NTU Singapore",
+    "NTU"
+   ]
+  },
+  {
+   "name": "University of Toronto",
+   "tier": 2,
+   "aliases": [
+    "UofT",
+    "U of T"
+   ]
+  },
+  {
+   "name": "University of Waterloo",
+   "tier": 2,
+   "aliases": [
+    "Waterloo"
+   ]
+  },
+  {
+   "name": "University of British Columbia",
+   "tier": 2,
+   "aliases": [
+    "UBC"
+   ]
+  },
+  {
+   "name": "McGill University",
+   "tier": 2,
+   "aliases": [
+    "McGill"
+   ]
+  },
+  {
+   "name": "University of Melbourne",
+   "tier": 2,
+   "aliases": [
+    "Melbourne University"
+   ]
+  },
+  {
+   "name": "University of Sydney",
+   "tier": 2,
+   "aliases": []
+  },
+  {
+   "name": "Australian National University",
+   "tier": 2,
+   "aliases": [
+    "ANU"
+   ]
+  },
+  {
+   "name": "Hong Kong University of Science and Technology",
+   "tier": 2,
+   "aliases": [
+    "HKUST"
+   ]
+  },
+  {
+   "name": "University of Hong Kong",
+   "tier": 2,
+   "aliases": [
+    "HKU"
+   ]
+  },
+  {
+   "name": "KAIST",
+   "tier": 2,
+   "aliases": [
+    "Korea Advanced Institute of Science and Technology"
+   ]
+  },
+  {
+   "name": "Seoul National University",
+   "tier": 2,
+   "aliases": [
+    "SNU Seoul"
+   ]
+  },
+  {
+   "name": "University of Tokyo",
+   "tier": 2,
+   "aliases": [
+    "Todai"
+   ]
+  },
+  {
+   "name": "TU Delft",
+   "tier": 2,
+   "aliases": [
+    "Delft University of Technology"
+   ]
+  },
+  {
+   "name": "KTH Royal Institute of Technology",
+   "tier": 2,
+   "aliases": [
+    "KTH"
+   ]
+  },
+  {
+   "name": "Arizona State University",
+   "tier": 2,
+   "aliases": [
+    "ASU"
+   ]
+  },
+  {
+   "name": "Northeastern University",
+   "tier": 2,
+   "aliases": [
+    "NEU"
+   ]
+  },
+  {
+   "name": "University of Southern California",
+   "tier": 2,
+   "aliases": [
+    "USC"
+   ]
+  }
+ ]
+}

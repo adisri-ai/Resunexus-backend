@@ -1,5 +1,6 @@
 import asyncio
 import json
+from  grading.education import ensure_education_criterion
 import os
 import re
 import time
@@ -42,7 +43,7 @@ MODEL_NAME = os.getenv(
 
 # Bump a version whenever the matching prompt/rubric changes: cached results
 # made with the old prompt then simply stop matching.
-JD_PROMPT_VERSION = "jd-v2"
+JD_PROMPT_VERSION = "jd-v3"
 SCORE_PROMPT_VERSION = "score-v2"
 
 MAX_ATTEMPTS = 5
@@ -218,7 +219,8 @@ async def extract_skills_from_jd(
         lambda r: _parse_skills(r.content),     # unusable output -> retried
     )
 
-    skills = _parse_skills(reply.content)
+    # the education criterion is scored by code, so its wording must be exactly the canonical one
+    skills = ensure_education_criterion(_parse_skills(reply.content))
 
     jd_cache.set(jd_key(scope, JD_PROMPT_VERSION, MODEL_NAME, jd_text), tuple(skills))
 
